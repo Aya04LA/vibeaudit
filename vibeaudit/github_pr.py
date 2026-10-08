@@ -34,10 +34,17 @@ def fingerprint(f: dict) -> str:
     return hashlib.sha1(key.encode()).hexdigest()[:12]
 
 
+def _source_label(f: dict) -> str:
+    if f["evidence"].get("source") == "ai":
+        confidence = sanitize(str(f["evidence"].get("confidence") or "medium"), 20)
+        return f"VibeAudit AI review (confidence: {confidence}). Double-check before acting"
+    return "VibeAudit"
+
+
 def inline_body(f: dict) -> str:
     return (
         f"**{BADGE[f['severity']]}: {sanitize(f['title'])}**\n\n{sanitize(f['explanation'])}\n\n"
-        f"**How to fix:** {sanitize(f['fix'])}\n\n<sub>VibeAudit</sub>\n<!-- vibeaudit:fp={fingerprint(f)} -->"
+        f"**How to fix:** {sanitize(f['fix'])}\n\n<sub>{_source_label(f)}</sub>\n<!-- vibeaudit:fp={fingerprint(f)} -->"
     )
 
 
@@ -68,7 +75,9 @@ def summary_markdown(report: dict) -> str:
     return (
         f"{MARKER}\n### 🛡️ VibeAudit security check\n\n{body}\n{notes}\n\n"
         f"<sub>Checks only what this PR changes: leaked keys, public env vars, fake/typo packages, "
-        f"vulnerable dependencies, Supabase RLS and Firebase rules. Commit {report['head'][:7]}.</sub>"
+        f"vulnerable dependencies, Supabase RLS and Firebase rules"
+        f"{', plus an AI review for authorization and access-control bugs' if report.get('ai') else ''}. "
+        f"Commit {report['head'][:7]}.</sub>"
     )
 
 
