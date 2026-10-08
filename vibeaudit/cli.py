@@ -47,7 +47,72 @@ def print_report(report: dict, color: bool) -> None:
     print(f"\n{cov} ({report['duration_s']}s)")
 
 
+def print_pr_report(report: dict, color: bool) -> None:
+    findings = report["findings"]
+    print(f"\nPR check {report['base'][:7]}...{report['head'][:7]}: "
+          f"{len(findings)} new issue{'s' if len(findings) != 1 else ''}")
+    for f in findings:
+        print(" " + _c(f"[{f['severity'].upper():<8}]", f["severity"], color) + f" {f['title']}")
+        print(f"   where: {f.get('location') or '-'}")
+        print(f"   fix:   {f['fix']}")
+    for n in report["notes"]:
+        print(f"Note: {n}")
+
+
+async def _run_pr(args) -> tuple[dict, list[str]]:
+    from .repo.pr import git_dir_for, scan_pr
+    from .repo.registry import Registry
+    from .safefetch import SafeClient
+
+    async with SafeClient() as client:
+        report = await scan_pr(git_dir_for(args.repo), args.base, args.head, registry=Registry(client))
+    messages: list[str] = []
+    if args.github:
+        from .github_pr import annotations, publish
+
+        for line in annotations(report):
+            print(line)
+        messages = await publish(report)
+    return report, messages
+
+
+def pr_main(argv: list[str]) -> int:
+    from .repo.pr import fails
+
+    parser = argparse.ArgumentParser(prog="vibeaudit pr", description="Check only what a pull request changes.")
+    parser.add_argument("--base", required=True, help="base branch/commit (e.g. origin/main)")
+    parser.add_argument("--head", default="HEAD", help="PR head commit (default: HEAD)")
+    parser.add_argument("--repo", default=".", help="path to the git checkout (default: .)")
+    parser.add_argument("--fail-on", default="high", choices=["critical", "high", "medium", "low", "none"],
+                        help="exit with code 1 if a finding at this severity or above is found (default: high)")
+    parser.add_argument("--github", action="store_true",
+                        help="running in GitHub Actions: comment on the PR, annotate lines, write the job summary")
+    parser.add_argument("--json", action="store_true", help="print the JSON report")
+    args = parser.parse_args(argv)
+
+    if sys.platform == "win32":
+        sys.stdout.reconfigure(encoding="utf-8")
+    try:
+        report, messages = asyncio.run(_run_pr(args))
+    except ScanError as exc:
+        print(f"PR check failed: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print_pr_report(report, color=sys.stdout.isatty())
+    for m in messages:
+        print(m)
+    if fails(report, args.fail_on):
+        print(f"Failing the check: found issues at '{args.fail_on}' severity or above.", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["pr"]:
+        return pr_main(argv[1:])
     parser = argparse.ArgumentParser(
         prog="vibeaudit",
         description="Security scan of a website (passive) or a public GitHub repository.",

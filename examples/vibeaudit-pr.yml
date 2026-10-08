@@ -1,0 +1,20 @@
+# Copy to .github/workflows/vibeaudit.yml in your repository.
+name: VibeAudit
+
+on:
+  pull_request:  # not pull_request_target: PRs from forks must not get your secrets
+
+permissions:
+  contents: read
+  pull-requests: write  # to comment on the PR
+
+jobs:
+  security-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # VibeAudit compares the PR with the branch it targets
+      - uses: OWNER/vibeaudit@v1  # replace OWNER with the GitHub account that publishes VibeAudit
+        with:
+          fail-on: high  # critical | high | medium | low | none
