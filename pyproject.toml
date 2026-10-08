@@ -3,16 +3,16 @@ name = "vibeaudit"
 version = "0.1.0"
 description = "Passive security scanner for vibe-coded websites"
 requires-python = ">=3.12"
+# Core: enough for repo scans, PR checks and static site scans (keeps the GitHub Action install fast).
 dependencies = [
     "httpx>=0.28,<0.29",
     "httpcore>=1.0,<2",
     "beautifulsoup4>=4.12",
-    "playwright>=1.48",
-    "fastapi>=0.110",
-    "uvicorn>=0.30",
 ]
 
 [project.optional-dependencies]
+site = ["playwright>=1.48"]  # headless-browser rendering for site scans
+api = ["fastapi>=0.110", "uvicorn>=0.30"]
 dev = ["pytest>=8", "pytest-asyncio>=0.23"]
 
 [project.scripts]

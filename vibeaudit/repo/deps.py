@@ -20,6 +20,7 @@ MAX_VULN_FINDINGS = 25
 NEW_PACKAGE_DAYS = 30
 WEAK_DOWNLOADS = 1000
 WEAK_AGE_DAYS = 90
+OSV_UNAVAILABLE = "Vulnerability database (OSV) unavailable; dependency CVEs not checked."
 
 NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "bun.lock")
 PY_LOCKS = ("poetry.lock", "uv.lock", "Pipfile.lock", "pdm.lock")
@@ -210,7 +211,7 @@ async def _check_vulns(registry: Registry, locked: dict[tuple[str, str, str], bo
     try:
         hits = await registry.osv(list(locked))
     except LookupFailed:
-        return [], ["Vulnerability database (OSV) unavailable; dependency CVEs not checked."]
+        return [], [OSV_UNAVAILABLE]
 
     pairs = [(q, vid) for q, ids in hits.items() for vid in ids]
     unique = list(dict.fromkeys((vid, q[0], q[1]) for q, vid in pairs))[:MAX_VULN_DETAILS]
@@ -245,29 +246,40 @@ async def _check_vulns(registry: Registry, locked: dict[tuple[str, str, str], bo
     return findings, notes
 
 
-async def check(deps: Deps, registry: Registry) -> tuple[list[Finding], list[str], list[str]]:
-    """Returns (findings, passed, notes)."""
-    findings = list(deps.findings)
-    notes: list[str] = []
+async def check_packages(
+    registry: Registry,
+    direct: dict[tuple[str, str], str],
+    locked: dict[tuple[str, str, str], bool],
+) -> tuple[list[Finding], list[Finding], list[str]]:
+    """Registry checks on `direct` deps and CVE checks on `locked` versions.
 
-    to_lookup = [(eco, name, m) for (eco, name), m in deps.direct.items() if not is_popular(name, eco)]
+    Returns (package findings, vulnerability findings, notes). Used for whole
+    repos and, with only the newly added packages, for pull requests.
+    """
+    notes: list[str] = []
+    to_lookup = [(eco, name, m) for (eco, name), m in direct.items() if not is_popular(name, eco)]
     if len(to_lookup) > MAX_REGISTRY_LOOKUPS:
         notes.append(f"Checked the first {MAX_REGISTRY_LOOKUPS} of {len(to_lookup)} less-common dependencies.")
         to_lookup = to_lookup[:MAX_REGISTRY_LOOKUPS]
 
     pkg_results, (vuln_findings, vuln_notes) = await asyncio.gather(
         asyncio.gather(*(_check_package(registry, eco, name, m) for eco, name, m in to_lookup)),
-        _check_vulns(registry, deps.locked) if deps.locked else asyncio.sleep(0, result=([], [])),
+        _check_vulns(registry, locked) if locked else asyncio.sleep(0, result=([], [])),
     )
-    for fs in pkg_results:
-        findings += fs
-    findings += vuln_findings
-    notes += vuln_notes
+    return [f for fs in pkg_results for f in fs], vuln_findings, notes + vuln_notes
+
+
+async def check(deps: Deps, registry: Registry) -> tuple[list[Finding], list[str], list[str]]:
+    """Returns (findings, passed, notes)."""
+    findings = list(deps.findings)
+    pkg_findings, vuln_findings, notes = await check_packages(registry, deps.direct, deps.locked)
+    findings += pkg_findings + vuln_findings
+    vuln_notes = [n for n in notes if "OSV" in n or "more vulnerable" in n]
 
     passed = []
     if deps.direct and not any(f.id in ("dep.not_found", "dep.typosquat") for f in findings):
         passed.append(f"All {len(deps.direct)} dependencies exist on their registries (no slopsquatting)")
-    if deps.locked and not vuln_findings and not vuln_notes:
+    if deps.locked and not vuln_findings and OSV_UNAVAILABLE not in notes:
         passed.append(f"No known vulnerabilities in {len(deps.locked)} locked dependency versions")
     if deps.manifests and not deps.locked:
         notes.append("No lockfile with exact versions found, so known-vulnerability (CVE) checks were limited.")
