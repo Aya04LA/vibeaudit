@@ -2,6 +2,7 @@
 name = "vibeaudit"
 version = "0.1.0"
 description = "Passive security scanner for vibe-coded websites"
+license = "Apache-2.0"
 requires-python = ">=3.12"
 # Core: enough for repo scans, PR checks and static site scans (keeps the GitHub Action install fast).
 dependencies = [
@@ -20,7 +21,7 @@ dev = ["pytest>=8", "pytest-asyncio>=0.23"]
 vibeaudit = "vibeaudit.cli:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
