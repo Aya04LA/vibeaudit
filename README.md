@@ -56,18 +56,31 @@ Security of the bot itself:
 - Comment text is sanitized (no HTML, no @mentions from PR-controlled names), and workflow-command output is escaped.
 - Secrets are always masked, because Actions logs on public repos are public.
 
+### AI review (optional)
+
+Pattern checks can't see the bug the pitch is about: an endpoint that never checks whether the user may touch *that* record (IDOR / missing authorization). With an Anthropic API key, the bot adds a Claude review of the PR focused on authorization, authentication gaps, injection, unverified webhooks, risky CORS, missing rate limits and privileged keys used without user checks.
+
+- **Read-only, no execution:** Claude can only `read_file`, `search` and `list_files` on the PR's commit (git blobs). There's no shell, filesystem or network, so instructions planted in a PR have nothing to act on, and PR content is marked as untrusted data in the prompt.
+- **Verified findings only:** every finding must cite a file, line and the exact code. The citation is checked against the real file before posting; anything that doesn't match, or sits in a file the PR doesn't touch, is dropped.
+- **Labelled:** AI comments are marked "AI review (confidence: …)" so people know to double-check them.
+- **Bounded:** capped turns, tokens and tool output. Each run reports tokens and an estimated cost (`report["ai"]`), the numbers you need to price credits.
+- **Safe failure:** off without a key (PRs from forks never get secrets), and refusals or API errors fall back to the standard checks.
+
+Enable it in the workflow with `anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}`. Default model is `claude-opus-5-5` at `high` effort; set `ai-model: claude-sonnet-5-5` for about half the cost.
+
 Run the same check locally before pushing:
 
 ```bash
 python -m vibeaudit pr --base origin/main          # exit code 1 if it finds high/critical issues
+python -m vibeaudit pr --base origin/main --ai     # plus the AI review (needs ANTHROPIC_API_KEY and the `ai` extra)
 ```
 
 ## Run it
 
 ```bash
 python -m venv .venv
-.venv/Scripts/pip install -e ".[dev,site,api]"   # macOS/Linux: .venv/bin/pip
-# core install (repo scans, PR checks) needs no extras; `site` adds the headless browser, `api` the web server
+.venv/Scripts/pip install -e ".[dev,site,api,ai]"   # macOS/Linux: .venv/bin/pip
+# core install (repo scans, PR checks) needs no extras; `site` adds the headless browser, `api` the web server, `ai` the Claude review
 .venv/Scripts/python -m playwright install chromium
 ```
 
@@ -78,7 +91,7 @@ python -m vibeaudit --local path/to/repo     # repo scan of a repo on your machi
 python -m vibeaudit example.com --json       # JSON report
 python -m vibeaudit example.com --no-browser # static HTML only (faster)
 uvicorn vibeaudit.api:app                    # POST /api/scan and /api/scan-repo {"url": "..."}
-pytest                                       # 104 tests
+pytest                                       # 116 tests
 ```
 
 Set `GITHUB_TOKEN` to raise GitHub's API limit from 60 to 5,000 requests/hour. To scan a site on your own machine during development, set `VIBEAUDIT_ALLOW_PRIVATE=1`. **Never set this in production.**
@@ -115,13 +128,12 @@ vibeaudit/
     deps.py          manifests/lockfiles, slopsquatting, typosquats, CVEs
     registry.py      npm / PyPI / OSV clients
     pr.py            diff-only PR scan with line mapping
+  ai/review.py     Claude review layer: read-only tools, verified citations, cost tracking
   github_pr.py     PR comments, inline review, annotations, job summary
   cli.py, api.py
 action.yml         the GitHub Action
 ```
 
-## Next phases
+## Roadmap
 
-3. Meta-tag ownership verification + ready-made prompt for AI builders
-4. AI architecture review (Claude) + credits/Stripe
-5. Verified active scans (Supabase RLS test, exposed paths), monitoring
+See [docs/DECISIONS.md](docs/DECISIONS.md) for the decision log, open decisions and release status.

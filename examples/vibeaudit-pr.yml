@@ -18,3 +18,5 @@ jobs:
       - uses: OWNER/vibeaudit@v1  # replace OWNER with the GitHub account that publishes VibeAudit
         with:
           fail-on: high  # critical | high | medium | low | none
+          # Optional AI review (authorization/IDOR bugs). Add the key under Settings > Secrets > Actions.
+          # anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}

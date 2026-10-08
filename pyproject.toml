@@ -13,6 +13,7 @@ dependencies = [
 [project.optional-dependencies]
 site = ["playwright>=1.48"]  # headless-browser rendering for site scans
 api = ["fastapi>=0.110", "uvicorn>=0.30"]
+ai = ["anthropic>=1.12"]  # Claude review layer (vibeaudit pr --ai)
 dev = ["pytest>=8", "pytest-asyncio>=0.23"]
 
 [project.scripts]
@@ -23,7 +24,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["vibeaudit", "vibeaudit.checks", "vibeaudit.repo"]
+packages = ["vibeaudit", "vibeaudit.checks", "vibeaudit.repo", "vibeaudit.ai"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

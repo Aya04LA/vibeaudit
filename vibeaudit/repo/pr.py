@@ -65,7 +65,8 @@ def _key(f: Finding) -> tuple[str, str]:
     return f.id, f.title
 
 
-async def scan_pr(git_dir: str, base: str, head: str, *, registry: Registry) -> dict:
+async def scan_pr(git_dir: str, base: str, head: str, *, registry: Registry, ai=None) -> dict:
+    """`ai`: an optional `vibeaudit.ai.review.AIReviewer` (paid tier)."""
     started = datetime.now(timezone.utc)
     repo = Repo(git_dir)
     try:
@@ -150,6 +151,14 @@ async def scan_pr(git_dir: str, base: str, head: str, *, registry: Registry) -> 
                     f.location = f"{path}:{line}"
                 findings.append(f)
 
+    # 4. Optional AI review: what pattern checks can't see (authorization, IDOR...).
+    ai_usage = None
+    if ai is not None:
+        ai_result = await ai.review_pr(repo, head_sha, added, changed_paths, findings)
+        findings += ai_result.findings
+        notes += ai_result.notes
+        ai_usage = ai_result.usage
+
     findings.sort(key=lambda f: (SEVERITIES.index(f.severity), f.category, f.id))
     out = []
     for f in findings:
@@ -174,6 +183,7 @@ async def scan_pr(git_dir: str, base: str, head: str, *, registry: Registry) -> 
             "lines_added": sum(len(v) for v in added.values()),
         },
         "notes": list(dict.fromkeys(notes)),
+        "ai": ai_usage,
     }
 
 

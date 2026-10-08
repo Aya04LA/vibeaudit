@@ -12,6 +12,12 @@ inputs:
   github-token:
     description: Token used to comment on the pull request.
     default: ${{ github.token }}
+  anthropic-api-key:
+    description: Optional. Enables the AI review for authorization/IDOR and similar bugs. Pass it from a repository secret (see examples/vibeaudit-pr.yml). PRs from forks never get secrets, so they get the standard checks only.
+    default: ""
+  ai-model:
+    description: Claude model for the AI review (default claude-opus-5-5; claude-sonnet-5-5 costs about half).
+    default: ""
 
 runs:
   using: composite
@@ -24,7 +30,13 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
-      run: python -m pip install --quiet --disable-pip-version-check "$ACTION_PATH"
+        WITH_AI: ${{ inputs.anthropic-api-key != '' }}
+      run: |
+        if [ "$WITH_AI" = "true" ]; then
+          python -m pip install --quiet --disable-pip-version-check "${ACTION_PATH}[ai]"
+        else
+          python -m pip install --quiet --disable-pip-version-check "$ACTION_PATH"
+        fi
 
     # Every value from the event goes through env vars, never ${{ }} inside `run:`,
     # so a crafted branch name or PR title can't inject shell commands.
@@ -52,4 +64,9 @@ runs:
         BASE_SHA: ${{ github.event.pull_request.base.sha }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         FAIL_ON: ${{ inputs.fail-on }}
-      run: python -m vibeaudit pr --base "$BASE_SHA" --head "$HEAD_SHA" --fail-on "$FAIL_ON" --github
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic-api-key }}
+        VIBEAUDIT_AI_MODEL: ${{ inputs.ai-model }}
+      run: |
+        args=(pr --base "$BASE_SHA" --head "$HEAD_SHA" --fail-on "$FAIL_ON" --github)
+        if [ -n "$ANTHROPIC_API_KEY" ]; then args+=(--ai); fi
+        python -m vibeaudit "${args[@]}"

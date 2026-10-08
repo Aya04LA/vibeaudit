@@ -57,6 +57,24 @@ def print_pr_report(report: dict, color: bool) -> None:
         print(f"   fix:   {f['fix']}")
     for n in report["notes"]:
         print(f"Note: {n}")
+    ai = report.get("ai")
+    if ai:
+        cost = f", ~${ai['estimated_cost_usd']:.2f}" if ai.get("estimated_cost_usd") is not None else ""
+        print(f"AI review: {ai['model']}, {ai['turns']} step(s), "
+              f"{ai['input_tokens'] + ai['cache_read_input_tokens']:,} input / {ai['output_tokens']:,} output tokens{cost}")
+
+
+def _make_ai_reviewer(args):
+    """Returns (reviewer or None, note explaining why it's off)."""
+    if not args.ai:
+        return None, None
+    if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
+        return None, "AI review skipped: no ANTHROPIC_API_KEY (normal on pull requests from forks, which get no secrets)."
+    try:
+        from .ai.review import AIReviewer
+    except ImportError:
+        return None, 'AI review skipped: install it with pip install "vibeaudit[ai]".'
+    return AIReviewer(model=args.ai_model, effort=args.ai_effort), None
 
 
 async def _run_pr(args) -> tuple[dict, list[str]]:
@@ -64,8 +82,11 @@ async def _run_pr(args) -> tuple[dict, list[str]]:
     from .repo.registry import Registry
     from .safefetch import SafeClient
 
+    ai, ai_note = _make_ai_reviewer(args)
     async with SafeClient() as client:
-        report = await scan_pr(git_dir_for(args.repo), args.base, args.head, registry=Registry(client))
+        report = await scan_pr(git_dir_for(args.repo), args.base, args.head, registry=Registry(client), ai=ai)
+    if ai_note:
+        report["notes"].append(ai_note)
     messages: list[str] = []
     if args.github:
         from .github_pr import annotations, publish
@@ -88,6 +109,11 @@ def pr_main(argv: list[str]) -> int:
     parser.add_argument("--github", action="store_true",
                         help="running in GitHub Actions: comment on the PR, annotate lines, write the job summary")
     parser.add_argument("--json", action="store_true", help="print the JSON report")
+    parser.add_argument("--ai", action="store_true",
+                        help="also run the Claude review for authorization/IDOR and similar issues (needs ANTHROPIC_API_KEY)")
+    parser.add_argument("--ai-model", help="Claude model for --ai (default: claude-opus-5-5, or $VIBEAUDIT_AI_MODEL)")
+    parser.add_argument("--ai-effort", choices=["low", "medium", "high", "xhigh", "max"],
+                        help="reasoning effort for --ai (default: high, or $VIBEAUDIT_AI_EFFORT)")
     args = parser.parse_args(argv)
 
     if sys.platform == "win32":
