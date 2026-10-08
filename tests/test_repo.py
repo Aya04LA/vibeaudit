@@ -295,3 +295,25 @@ async def test_not_a_repo(tmp_path):
 def test_env_value_classification(key, value, secret):
     from vibeaudit.repo.code_checks import env_value_is_secret
     assert env_value_is_secret(key, value) is secret
+
+
+# --- public env var secrets: real uses only ---------------------------------------------
+
+@pytest.mark.parametrize("path,text,expected", [
+    # read as env vars in app code: caught
+    ("src/ai.ts", "const k = import.meta.env.VITE_OPENAI_API_KEY;", ["VITE_OPENAI_API_KEY"]),
+    ("app/page.tsx", "fetch(url, {headers: {key: process.env.NEXT_PUBLIC_STRIPE_SECRET}})", ["NEXT_PUBLIC_STRIPE_SECRET"]),
+    # assigned in env / CI / container files: caught
+    (".env.production", "VITE_GEMINI_API_KEY=abc", ["VITE_GEMINI_API_KEY"]),
+    (".github/workflows/deploy.yml", "    VITE_OPENAI_API_KEY: ${{ secrets.OPENAI }}", ["VITE_OPENAI_API_KEY"]),
+    ("Dockerfile", "ENV NEXT_PUBLIC_DATABASE_URL=postgres://x", ["NEXT_PUBLIC_DATABASE_URL"]),
+    # not env var uses: ignored
+    ("scanner/rules.py", "PUBLIC_ENV_SECRET_RE = re.compile(...)", []),
+    ("src/config.ts", "// remember: never use VITE_OPENAI_API_KEY in the browser", []),
+    ("tests/test_x.py", "x = import.meta.env.VITE_OPENAI_API_KEY", []),
+    ("README.md", "Set `import.meta.env.VITE_OPENAI_API_KEY`", []),
+    ("src/sb.ts", "createClient(url, import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY)", []),
+])
+def test_public_env_secret_uses(path, text, expected):
+    from vibeaudit.repo.code_checks import public_env_secret_uses
+    assert [v for v, _ in public_env_secret_uses(text, path)] == expected

@@ -102,7 +102,9 @@ async def scan_git_dir(git_dir: str, *, target: str, client: SafeClient, meta: d
 
     # Backend access rules
     sql = {p: t for p, t in files.items() if backend_rules.is_supabase_sql(p)}
-    uses_supabase = "Supabase" in stack["backend"] or any(SUPABASE_URL_RE.search(t) for t in files.values())
+    uses_supabase = "Supabase" in stack["backend"] or any(
+        SUPABASE_URL_RE.search(t) for p, t in files.items() if not code_checks.TEST_OR_DOC_RE.search(p)
+    )
     if sql:
         f, p = backend_rules.check_supabase(sql)
         findings += f

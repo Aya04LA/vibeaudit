@@ -11,11 +11,20 @@ from ..secretpatterns import JWT_RE, PATTERNS, jwt_claims, mask
 
 ENV_FILE_RE = re.compile(r"(^|/)\.env(\.[\w.-]+)?$")
 ENV_TEMPLATE_RE = re.compile(r"\.(example|sample|template|dist|defaults?)$|\.env\.(test|ci)$", re.I)
-PUBLIC_ENV_SECRET_RE = re.compile(
-    r"\b((?:VITE|NEXT_PUBLIC|REACT_APP|EXPO_PUBLIC|NUXT_PUBLIC|GATSBY|PUBLIC)_[A-Z0-9_]*?"
+_PUBLIC_SECRET_NAME = (
+    r"((?:VITE|NEXT_PUBLIC|REACT_APP|EXPO_PUBLIC|NUXT_PUBLIC|GATSBY|PUBLIC)_[A-Z0-9_]*?"
     r"(?:SECRET|SERVICE_ROLE|PRIVATE_KEY|OPENAI|ANTHROPIC|CLAUDE|GROQ|GEMINI|MISTRAL|REPLICATE|STRIPE_SK|"
     r"SENDGRID|RESEND|TWILIO_AUTH|DATABASE_URL|DB_PASSWORD|ADMIN_PASSWORD)[A-Z0-9_]*)\b"
 )
+PUBLIC_ENV_SECRET_RE = re.compile(r"\b" + _PUBLIC_SECRET_NAME)
+# In code, only count the name when it's read as an env var...
+PUBLIC_ENV_READ_RE = re.compile(
+    r"(?:import\.meta\.env\.|process\.env\.|\benv\.|\benv\[\s*['\"]|getenv\(\s*['\"]|Deno\.env\.get\(\s*['\"])"
+    + _PUBLIC_SECRET_NAME
+)
+# ...and in env/CI/shell files, when it's assigned at the start of a line.
+PUBLIC_ENV_ASSIGN_RE = re.compile(r"^[ \t]*(?:export[ \t]+|ENV[ \t]+|-[ \t]+)?" + _PUBLIC_SECRET_NAME + r"[ \t]*[=:]", re.M)
+ENV_LIKE_FILE_RE = re.compile(r"(^|/)(\.env[\w.-]*|Dockerfile[\w.-]*|[\w.-]+\.(ya?ml|sh|toml))$", re.I)
 PUBLIC_PREFIX_RE = re.compile(r"(VITE|NEXT_PUBLIC|REACT_APP|EXPO_PUBLIC|NUXT_PUBLIC|GATSBY|PUBLIC)_")
 # Publishable/anon keys are meant to be public even when the name looks scary.
 PUBLIC_ENV_OK_RE = re.compile(r"PUBLISHABLE|ANON|_PK_|PUBLIC_KEY$|SITE_KEY|CLIENT_ID")
@@ -81,6 +90,20 @@ def env_value_is_secret(key: str, value: str) -> bool:
     if PUBLIC_PREFIX_RE.match(key):
         return bool(PUBLIC_ENV_SECRET_RE.search(key))  # e.g. VITE_OPENAI_API_KEY
     return bool(SECRET_KEY_NAME_RE.search(key))
+
+
+def public_env_secret_uses(text: str, path: str):
+    """Yield (variable, offset) where a secret-looking public env var is read or set.
+
+    Tests and docs are skipped: they mention these names as examples.
+    """
+    if SKIP_SECRET_SCAN.search(path) or TEST_OR_DOC_RE.search(path):
+        return
+    pattern = PUBLIC_ENV_ASSIGN_RE if ENV_LIKE_FILE_RE.search(path) else PUBLIC_ENV_READ_RE
+    for m in pattern.finditer(text):
+        var = m.group(1)
+        if not PUBLIC_ENV_OK_RE.search(var):
+            yield var, m.start(1)
 
 
 def secret_severity(secret_rule_id: str) -> str:
@@ -177,14 +200,11 @@ def check(files: dict[str, str], all_paths: list[str]) -> tuple[list[Finding], l
     # Secrets routed through public env vars (VITE_OPENAI_API_KEY, ...)
     seen_vars: set[str] = set()
     for path, text in files.items():
-        if SKIP_SECRET_SCAN.search(path):
-            continue
-        for m in PUBLIC_ENV_SECRET_RE.finditer(text):
-            var = m.group(1)
-            if var in seen_vars or PUBLIC_ENV_OK_RE.search(var):
+        for var, pos in public_env_secret_uses(text, path):
+            if var in seen_vars:
                 continue
             seen_vars.add(var)
-            line = text.count("\n", 0, m.start()) + 1
+            line = text.count("\n", 0, pos) + 1
             findings.append(make("repo.public_env_secret", location=f"{path}:{line}", var=var))
 
     # Committed dependency/cache folders

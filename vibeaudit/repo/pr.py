@@ -16,13 +16,12 @@ from ..findings import SEVERITIES, Finding, make
 from ..scanner import ScanError
 from . import backend_rules, deps
 from .code_checks import (
-    PUBLIC_ENV_OK_RE,
-    PUBLIC_ENV_SECRET_RE,
     SKIP_SECRET_SCAN,
     env_line,
     env_value_is_secret,
     find_secrets,
     is_env_file,
+    public_env_secret_uses,
     secret_finding,
 )
 from .git import GitError, Repo
@@ -93,9 +92,8 @@ async def scan_pr(git_dir: str, base: str, head: str, *, registry: Registry, ai=
                 if value not in seen:
                     seen.add(value)
                     findings.append(secret_finding(rule_id, value, f"{path}:{n}", path=path))
-            for m in PUBLIC_ENV_SECRET_RE.finditer(text):
-                var = m.group(1)
-                if var not in seen and not PUBLIC_ENV_OK_RE.search(var):
+            for var, _ in public_env_secret_uses(text, path):
+                if var not in seen:
                     seen.add(var)
                     findings.append(make("repo.public_env_secret", location=f"{path}:{n}", var=var))
             if env_file and path not in seen:
