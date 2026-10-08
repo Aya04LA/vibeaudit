@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0  # VibeAudit compares the PR with the branch it targets
-      - uses: OWNER/vibeaudit@v1  # replace OWNER with the GitHub account that publishes VibeAudit
+      - uses: Aya04LA/vibeaudit@v1
         with:
           fail-on: high  # critical | high | medium | low | none
           # Optional AI review (authorization/IDOR bugs). Add the key under Settings > Secrets > Actions.

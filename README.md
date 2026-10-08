@@ -137,3 +137,7 @@ action.yml         the GitHub Action
 ## Roadmap
 
 See [docs/DECISIONS.md](docs/DECISIONS.md) for the decision log, open decisions and release status.
+
+## License
+
+[Apache-2.0](LICENSE)
