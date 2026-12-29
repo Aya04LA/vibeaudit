@@ -35,7 +35,7 @@ async def repo_metadata(client: SafeClient, owner: str, name: str) -> dict | Non
         return None
     data = json.loads(res.body)
     if data.get("private"):
-        raise RepoUnavailable("Private repositories need the GitHub App (coming soon)")
+        raise RepoUnavailable("This repository is private: clone it and run `vibeaudit path/to/it` instead")
     if data.get("size", 0) > MAX_REPO_KB:
         raise RepoUnavailable(f"Repository is too large to scan ({data['size'] // 1024} MB)")
     return {

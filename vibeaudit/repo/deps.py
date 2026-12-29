@@ -22,6 +22,9 @@ WEAK_DOWNLOADS = 1000
 WEAK_AGE_DAYS = 90
 OSV_UNAVAILABLE = "Vulnerability database (OSV) unavailable; dependency CVEs not checked."
 
+LOOKUP_NOTE = "The package registry didn't answer for"
+LOOKUPS_CAPPED = "Checked the first"
+
 NPM_LOCKS = ("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "bun.lock")
 PY_LOCKS = ("poetry.lock", "uv.lock", "Pipfile.lock", "pdm.lock")
 REQ_LINE_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*(\[[^\]]*\])?\s*(.*)$")
@@ -34,6 +37,8 @@ class Deps:
     locked: dict[tuple[str, str, str], bool] = field(default_factory=dict)  # (eco, name, version) -> dev only
     findings: list[Finding] = field(default_factory=list)
     manifests: list[str] = field(default_factory=list)
+    own: set[tuple[str, str]] = field(default_factory=set)  # packages this repository defines itself (workspaces)
+    unread_locks: list[str] = field(default_factory=list)  # lockfiles whose versions we couldn't read
 
 
 def _npm_target(name: str, spec: str) -> str | None:
@@ -71,12 +76,74 @@ def _parse_toml_lock(text: str) -> dict[tuple[str, str, str], bool]:
     return {("PyPI", p["name"], p["version"]): False for p in doc.get("package", []) if "name" in p and "version" in p}
 
 
+def _parse_pipfile_lock(text: str) -> dict[tuple[str, str, str], bool]:
+    doc = json.loads(text)
+    return {("PyPI", name, meta["version"].lstrip("=")): section == "develop"
+            for section in ("develop", "default") for name, meta in doc.get(section, {}).items() if "version" in meta}
+
+
+def _split_spec(spec: str) -> tuple[str, str]:
+    """'@scope/name@1.2.3' -> ('@scope/name', '1.2.3')."""
+    name, _, version = spec[1:].partition("@") if spec.startswith("@") else spec.partition("@")
+    return ("@" + name if spec.startswith("@") else name), version
+
+
+def _parse_yarn_lock(text: str) -> dict[tuple[str, str, str], bool]:
+    """Yarn 1 and Yarn 2+ lockfiles."""
+    out, name = {}, None
+    for line in text.splitlines():
+        if line and not line.startswith((" ", "#")):
+            first = line.rstrip(":").split(",")[0].strip().strip('"')  # `"a@^1", a@^1.2:` or `"a@npm:^1":`
+            name, wanted = _split_spec(first)
+            if wanted.startswith("npm:") and re.search(r"[a-z]", wanted[4:]):  # alias: foo@npm:real@^1
+                name = _split_spec(wanted[4:])[0] or name
+            if name == "__metadata" or re.match(r"(workspace|file|link|portal|patch):", wanted):
+                name = None
+        elif name and (m := re.match(r"  version:? \"?([^\"\s]+)", line)):
+            out["npm", name, m.group(1)] = False
+    return out
+
+
+def _parse_pnpm_lock(text: str) -> dict[tuple[str, str, str], bool]:
+    """The keys of `packages:`: `/a/1.0.0`, `/a@1.0.0(peer@2)` or `a@1.0.0`, depending on the pnpm version."""
+    out, inside, key = {}, False, None
+    for line in text.splitlines():
+        if line and not line.startswith(" "):
+            inside = line.startswith("packages:")
+        elif inside and (m := re.match(r"  ['\"]?/?((?:@[\w.-]+/)?[\w.-]+)[@/](\d[^\s'\":(_]*)", line)):
+            key = ("npm", m.group(1), m.group(2))
+            out[key] = False
+        elif inside and key and re.match(r"    dev: true", line):
+            out[key] = True
+    return out
+
+
+def _parse_bun_lock(text: str) -> dict[tuple[str, str, str], bool]:
+    """bun.lock is JSON with trailing commas: "name": ["name@1.2.3", ...]."""
+    packages = text[text.index('"packages"'):] if '"packages"' in text else ""
+    out = {}
+    for m in re.finditer(r'^\s+"[^"\n]+":\s*\["([^"\n]+)"', packages, re.M):
+        name, version = _split_spec(m.group(1))
+        if version[:1].isdigit():
+            out["npm", name, version] = False
+    return out
+
+
+LOCK_PARSERS = {
+    "package-lock.json": _parse_package_lock, "npm-shrinkwrap.json": _parse_package_lock,
+    "yarn.lock": _parse_yarn_lock, "pnpm-lock.yaml": _parse_pnpm_lock, "bun.lock": _parse_bun_lock,
+    "poetry.lock": _parse_toml_lock, "uv.lock": _parse_toml_lock, "pdm.lock": _parse_toml_lock,
+    "Pipfile.lock": _parse_pipfile_lock,
+}
+REQUIREMENTS_RE = re.compile(r"(^|/)(requirements[\w.-]*|requirements/[\w.-]+)\.txt$")
+
+
 def _parse_requirements(text: str) -> tuple[list[str], dict[str, str], int]:
     """Returns (names, pinned name->version, unpinned count)."""
     names, pinned, unpinned = [], {}, 0
-    for raw in text.splitlines():
-        line = raw.split(" #", 1)[0].strip()
-        if not line or line.startswith(("#", "-", "--")) or "://" in line or line.startswith((".", "/")):
+    for raw in re.sub(r"\\\r?\n", " ", text).splitlines():  # pip-compile puts hashes on continuation lines
+        line = re.split(r"(?:^|\s)#|\s--", raw, maxsplit=1)[0].strip()
+        if not line or line.startswith("-") or "://" in line or line.startswith((".", "/")):
             continue
         line = line.split(";", 1)[0].strip()  # environment markers
         m = REQ_LINE_RE.match(line)
@@ -110,10 +177,12 @@ def parse(files: dict[str, str], all_paths: list[str]) -> Deps:
         if "node_modules/" in path:
             continue
         base = posixpath.basename(path)
-        text = files[path]
+        text = files[path].lstrip("\ufeff")
         try:
             if base == "package.json":
                 doc = json.loads(text)
+                if isinstance(doc.get("name"), str):
+                    deps.own.add(("npm", doc["name"]))
                 prod = {**doc.get("dependencies", {}), **doc.get("optionalDependencies", {})}
                 entries = {**doc.get("devDependencies", {}), **prod}
                 if not isinstance(entries, dict) or not entries:
@@ -133,11 +202,12 @@ def parse(files: dict[str, str], all_paths: list[str]) -> Deps:
                     for name, spec in entries.items():
                         if re.fullmatch(r"\d+\.\d+\.\d+", str(spec)):
                             deps.locked[("npm", name, spec)] = name in doc.get("devDependencies", {})
-            elif base in ("package-lock.json", "npm-shrinkwrap.json"):
-                deps.locked.update(_parse_package_lock(text))
-            elif base in ("poetry.lock", "uv.lock"):
-                deps.locked.update(_parse_toml_lock(text))
-            elif re.fullmatch(r"requirements[\w.-]*\.txt", base):
+            elif base in LOCK_PARSERS:
+                found = LOCK_PARSERS[base](text)
+                deps.locked.update(found)
+                if not found and len(text) > 500:
+                    deps.unread_locks.append(path)
+            elif REQUIREMENTS_RE.search(path):
                 names, pinned, unpinned = _parse_requirements(text)
                 if not names:
                     continue
@@ -150,8 +220,17 @@ def parse(files: dict[str, str], all_paths: list[str]) -> Deps:
                     deps.findings.append(make("repo.unpinned_python", location=path, path=path, count=unpinned))
             elif base == "pyproject.toml":
                 doc = tomllib.loads(text)
-                reqs = list(doc.get("project", {}).get("dependencies", []))
-                poetry = doc.get("tool", {}).get("poetry", {}).get("dependencies", {})
+                project = doc.get("project", {})
+                if isinstance(project.get("name"), str):
+                    deps.own.add(("PyPI", project["name"]))
+                reqs = list(project.get("dependencies", []))
+                for group in (*project.get("optional-dependencies", {}).values(), *doc.get("dependency-groups", {}).values()):
+                    reqs += [q for q in group if isinstance(q, str)]
+                poetry_tool = doc.get("tool", {}).get("poetry", {})
+                poetry = {**poetry_tool.get("dependencies", {}), **poetry_tool.get("dev-dependencies", {})}
+                for group in poetry_tool.get("group", {}).values():
+                    poetry.update(group.get("dependencies", {}))
+                poetry = {n: v for n, v in poetry.items() if not (isinstance(v, dict) and ("path" in v or "git" in v))}
                 names = [m.group(1) for r in reqs if (m := REQ_LINE_RE.match(r.strip()))]
                 names += [n for n in poetry if n.lower() != "python"]
                 if names:
@@ -159,7 +238,13 @@ def parse(files: dict[str, str], all_paths: list[str]) -> Deps:
                 for n in names:
                     deps.direct.setdefault(("PyPI", n), path)
         except (ValueError, tomllib.TOMLDecodeError, AttributeError, TypeError):
+            if base in LOCK_PARSERS:
+                deps.unread_locks.append(path)
             continue  # malformed manifest: skip rather than crash the scan
+    deps.unread_locks += [p for p in all_paths if "node_modules/" not in p and p not in files
+                          and posixpath.basename(p) in (*LOCK_PARSERS, "bun.lockb")]
+    for key in deps.own:  # a workspace package isn't on the registry, and isn't meant to be
+        deps.direct.pop(key, None)
     return deps
 
 
@@ -169,11 +254,12 @@ def _age_days(info: PackageInfo) -> int | None:
     return (datetime.now(timezone.utc) - info.created).days
 
 
-async def _check_package(registry: Registry, eco: str, name: str, manifest: str) -> list[Finding]:
+async def _check_package(registry: Registry, eco: str, name: str, manifest: str) -> list[Finding] | None:
+    """None: the registry didn't answer, so nothing is known about this package."""
     try:
         info = await (registry.npm(name) if eco == "npm" else registry.pypi(name))
     except LookupFailed:
-        return []
+        return None
     reg_name = "npm" if eco == "npm" else "PyPI"
     popular = closest_popular(name, eco)
     if info is None:
@@ -202,6 +288,13 @@ async def _check_package(registry: Registry, eco: str, name: str, manifest: str)
     return []
 
 
+def _version_key(version: str) -> tuple:
+    """Orders 9.0.1 < 10.0.0 and 2.0.0-rc.1 < 2.0.0. Good enough to pick an upgrade."""
+    release, _, pre = version.lstrip("v").split("+", 1)[0].partition("-")
+    numbers = tuple(int(n) for n in re.findall(r"\d+", release))
+    return numbers + (0,) * (6 - len(numbers)), not (pre or re.search(r"\d(a|b|rc|dev)\d", release)), pre
+
+
 def _downgrade(sev: str) -> str:
     return SEVERITIES[min(SEVERITIES.index(sev) + 1, SEVERITIES.index("low"))]
 
@@ -226,7 +319,10 @@ async def _check_vulns(registry: Registry, locked: dict[tuple[str, str, str], bo
         vulns = [details[i] for i in ids if i in details] or [Vuln(i, i, "medium", []) for i in ids]
         worst = min((v.severity for v in vulns), key=SEVERITIES.index)
         dev = locked[(eco, name, version)]
-        fixed = sorted({f for v in vulns for f in v.fixed})
+        # The first release that fixes each problem and is newer than this one; then the newest of those.
+        now = _version_key(version)
+        fixed = sorted((min(newer, key=_version_key) for v in vulns
+                        if (newer := [f for f in v.fixed if _version_key(f) > now])), key=_version_key)
         summary = "; ".join(f"{v.id}: {v.summary}" for v in vulns[:3])
         if len(vulns) > 3:
             summary += f"; and {len(vulns) - 3} more"
@@ -259,14 +355,21 @@ async def check_packages(
     notes: list[str] = []
     to_lookup = [(eco, name, m) for (eco, name), m in direct.items() if not is_popular(name, eco)]
     if len(to_lookup) > MAX_REGISTRY_LOOKUPS:
-        notes.append(f"Checked the first {MAX_REGISTRY_LOOKUPS} of {len(to_lookup)} less-common dependencies.")
+        notes.append(f"{LOOKUPS_CAPPED} {MAX_REGISTRY_LOOKUPS} of {len(to_lookup)} less-common dependencies.")
         to_lookup = to_lookup[:MAX_REGISTRY_LOOKUPS]
 
     pkg_results, (vuln_findings, vuln_notes) = await asyncio.gather(
         asyncio.gather(*(_check_package(registry, eco, name, m) for eco, name, m in to_lookup)),
         _check_vulns(registry, locked) if locked else asyncio.sleep(0, result=([], [])),
     )
-    return [f for fs in pkg_results for f in fs], vuln_findings, notes + vuln_notes
+    failed = sum(1 for fs in pkg_results if fs is None)
+    if failed:
+        notes.append(f"{LOOKUP_NOTE} {failed} package{'s' if failed != 1 else ''}, so fake or misspelled names may be missed.")
+    return [f for fs in pkg_results for f in fs or []], vuln_findings, notes + vuln_notes
+
+
+def unread_note(paths: list[str]) -> str:
+    return f"Couldn't read the versions in {', '.join(paths[:3])}, so known vulnerabilities there weren't checked."
 
 
 async def check(deps: Deps, registry: Registry) -> tuple[list[Finding], list[str], list[str]]:
@@ -274,13 +377,15 @@ async def check(deps: Deps, registry: Registry) -> tuple[list[Finding], list[str
     findings = list(deps.findings)
     pkg_findings, vuln_findings, notes = await check_packages(registry, deps.direct, deps.locked)
     findings += pkg_findings + vuln_findings
-    vuln_notes = [n for n in notes if "OSV" in n or "more vulnerable" in n]
 
     passed = []
-    if deps.direct and not any(f.id in ("dep.not_found", "dep.typosquat") for f in findings):
+    unsure = any(n.startswith((LOOKUP_NOTE, LOOKUPS_CAPPED)) for n in notes)
+    if deps.direct and not unsure and not any(f.id in ("dep.not_found", "dep.typosquat") for f in findings):
         passed.append(f"All {len(deps.direct)} dependencies exist on their registries (no slopsquatting)")
-    if deps.locked and not vuln_findings and OSV_UNAVAILABLE not in notes:
+    if deps.locked and not vuln_findings and OSV_UNAVAILABLE not in notes and not deps.unread_locks:
         passed.append(f"No known vulnerabilities in {len(deps.locked)} locked dependency versions")
-    if deps.manifests and not deps.locked:
+    if deps.unread_locks:
+        notes.append(unread_note(deps.unread_locks))
+    elif deps.manifests and not deps.locked:
         notes.append("No lockfile with exact versions found, so known-vulnerability (CVE) checks were limited.")
     return findings, passed, notes

@@ -20,7 +20,7 @@ PRIVACY_RE = re.compile(
     re.I,
 )
 PERSONAL_FIELD_RE = re.compile(
-    r"e-?mail|courriel|phone|t[ée]l[ée]phone|\btel\b|mobile|password|mot de passe|passwort|contrase",
+    r"e-?mail|courriel|phone|t[ée]l[ée]phone|\btel\b|\bmobile(?![-_ ]?(?:menu|nav|toggle|view))|password|mot de passe|passwort|contrase",
     re.I,
 )
 PERSONAL_AUTOCOMPLETE = {

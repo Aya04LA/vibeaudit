@@ -1,4 +1,4 @@
-"""Command line: `python -m vibeaudit https://example.com`."""
+"""Command line: `vibeaudit https://example.com`, `vibeaudit --local .`, `vibeaudit pr --base main`."""
 
 from __future__ import annotations
 
@@ -8,8 +8,10 @@ import json
 import os
 import sys
 
+from . import __version__
+from .findings import fails
 from .repo.git import parse_github_url
-from .repo.scanner import scan_local, scan_repo
+from .repo.scanner import scan_local, scan_repo, uncommitted_note
 from .scanner import ScanError, scan
 
 COLORS = {"critical": "\033[1;31m", "high": "\033[31m", "medium": "\033[33m", "low": "\033[36m", "info": "\033[2m"}
@@ -20,23 +22,46 @@ def _c(text: str, sev: str, enabled: bool) -> str:
     return f"{COLORS[sev]}{text}{RESET}" if enabled else text
 
 
+def _print_findings(findings: list[dict], color: bool) -> None:
+    """Every finding with why it matters. A fix that several findings share is printed once."""
+    fixed: dict[str, int] = {}
+    for i, f in enumerate(findings, 1):
+        print(f"\n{i:>2}. " + _c(f"[{f['severity'].upper()}]", f["severity"], color) + f" {f['title']}")
+        if f["evidence"].get("source") == "ai":
+            print("    from:  AI review, double-check it before acting")
+        if f.get("location"):
+            print(f"    where: {f['location']}")
+        if f["evidence"].get("match"):
+            print(f"    found: {f['evidence']['match']}")
+        print(f"    why:   {f['explanation']}")
+        if f["fix"] in fixed:
+            print(f"    fix:   same as number {fixed[f['fix']]}")
+        else:
+            fixed[f["fix"]] = i
+            print(f"    fix:   {f['fix']}")
+
+
+def _print_first(findings: list[dict]) -> None:
+    urgent = [f"{n} {s}" for s in ("critical", "high") if (n := sum(f["severity"] == s for f in findings))]
+    if urgent:
+        print(f"Fix first: {' and '.join(urgent)}.")
+
+
 def print_report(report: dict, color: bool) -> None:
     print(f"\n{report['final_url']}")
-    print(f"Score: {report['overall_score']}/100  (grade {report['grade']})")
-    for cat, data in report["categories"].items():
-        print(f"  {cat:<9} {data['score']:>3}")
+    if report["overall_score"] is None:
+        print("Score: none, see the note below")
+    else:
+        print(f"Score: {report['overall_score']}/100  (grade {report['grade']})")
+        for cat, data in report["categories"].items():
+            print(f"  {cat:<9} {data['score'] if data['score'] is not None else 'not checked':>3}")
     stack = {k: v for k, v in report["stack"].items() if v}
     if stack:
         print("Stack: " + "; ".join(f"{k}: {', '.join(v)}" for k, v in stack.items()))
 
-    print(f"\nFindings ({len(report['findings'])})")
-    for f in report["findings"]:
-        print(" " + _c(f"[{f['severity'].upper():<8}]", f["severity"], color) + f" {f['title']}")
-        if f.get("location"):
-            print(f"   where: {f['location']}")
-        if f["evidence"].get("match"):
-            print(f"   found: {f['evidence']['match']}")
-        print(f"   fix:   {f['fix']}")
+    print(f"\nFindings: {len(report['findings'])}")
+    _print_first(report["findings"])
+    _print_findings(report["findings"], color)
     if report["passed"]:
         print("\nPassed")
         for p in report["passed"]:
@@ -51,12 +76,10 @@ def print_pr_report(report: dict, color: bool) -> None:
     findings = report["findings"]
     print(f"\nPR check {report['base'][:7]}...{report['head'][:7]}: "
           f"{len(findings)} new issue{'s' if len(findings) != 1 else ''}")
-    for f in findings:
-        print(" " + _c(f"[{f['severity'].upper():<8}]", f["severity"], color) + f" {f['title']}")
-        print(f"   where: {f.get('location') or '-'}")
-        print(f"   fix:   {f['fix']}")
+    _print_first(findings)
+    _print_findings(findings, color)
     for n in report["notes"]:
-        print(f"Note: {n}")
+        print(f"\nNote: {n}")
     ai = report.get("ai")
     if ai:
         cost = f", ~${ai['estimated_cost_usd']:.2f}" if ai.get("estimated_cost_usd") is not None else ""
@@ -73,7 +96,7 @@ def _make_ai_reviewer(args):
     try:
         from .ai.review import AIReviewer
     except ImportError:
-        return None, 'AI review skipped: install it with pip install "vibeaudit[ai]".'
+        return None, 'AI review skipped: run pip install "vibeaudit[ai] @ git+https://github.com/Aya04LA/vibeaudit" first.'
     return AIReviewer(model=args.ai_model, effort=args.ai_effort), None
 
 
@@ -87,19 +110,19 @@ async def _run_pr(args) -> tuple[dict, list[str]]:
         report = await scan_pr(git_dir_for(args.repo), args.base, args.head, registry=Registry(client), ai=ai)
     if ai_note:
         report["notes"].append(ai_note)
+    if note := uncommitted_note(args.repo) if args.head == "HEAD" and not args.github else None:
+        report["notes"].append(note)
     messages: list[str] = []
     if args.github:
         from .github_pr import annotations, publish
 
         for line in annotations(report):
-            print(line)
+            print(line, file=sys.stderr if args.json else sys.stdout)  # GitHub reads them from either
         messages = await publish(report)
     return report, messages
 
 
 def pr_main(argv: list[str]) -> int:
-    from .repo.pr import fails
-
     parser = argparse.ArgumentParser(prog="vibeaudit pr", description="Check only what a pull request changes.")
     parser.add_argument("--base", required=True, help="base branch/commit (e.g. origin/main)")
     parser.add_argument("--head", default="HEAD", help="PR head commit (default: HEAD)")
@@ -116,8 +139,7 @@ def pr_main(argv: list[str]) -> int:
                         help="reasoning effort for --ai (default: high, or $VIBEAUDIT_AI_EFFORT)")
     args = parser.parse_args(argv)
 
-    if sys.platform == "win32":
-        sys.stdout.reconfigure(encoding="utf-8")
+    _progress("Checking what changed")
     try:
         report, messages = asyncio.run(_run_pr(args))
     except ScanError as exc:
@@ -128,34 +150,60 @@ def pr_main(argv: list[str]) -> int:
     else:
         print_pr_report(report, color=sys.stdout.isatty())
     for m in messages:
-        print(m)
+        print(m, file=sys.stderr if args.json else sys.stdout)
     if fails(report, args.fail_on):
         print(f"Failing the check: found issues at '{args.fail_on}' severity or above.", file=sys.stderr)
         return 1
     return 0
 
 
+def _progress(text: str) -> None:
+    if sys.stderr.isatty():
+        print(f"{text}…", file=sys.stderr)
+
+
 def main(argv: list[str] | None = None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
+    if sys.platform == "win32":
+        sys.stdout.reconfigure(encoding="utf-8")
+    try:
+        return _main(sys.argv[1:] if argv is None else argv)
+    except KeyboardInterrupt:
+        print("Cancelled.", file=sys.stderr)
+        return 130
+
+
+def _main(argv: list[str]) -> int:
     if argv[:1] == ["pr"]:
         return pr_main(argv[1:])
     parser = argparse.ArgumentParser(
         prog="vibeaudit",
-        description="Security scan of a website (passive) or a public GitHub repository.",
+        description="Security scan of a website (it only looks, like a visitor would) or of a git repository.",
+        epilog="To check only what a branch or pull request changes: vibeaudit pr --base main  (vibeaudit pr --help). "
+               "Exit codes: 0 fine, 1 --fail-on found something, 2 the scan couldn't run.",
     )
-    parser.add_argument("url", nargs="?", help="site URL or https://github.com/owner/repo")
-    parser.add_argument("--local", metavar="PATH", help="scan a git repository on this machine instead")
+    parser.add_argument("url", nargs="?", help="site URL, https://github.com/owner/repo, or a folder on this machine")
+    parser.add_argument("--local", metavar="PATH", help="scan a git repository on this machine")
     parser.add_argument("--json", action="store_true", help="print the JSON report")
     parser.add_argument("--out", help="also write the JSON report to this file")
     parser.add_argument("--no-browser", action="store_true", help="skip headless-browser rendering")
+    parser.add_argument("--fail-on", default="none", choices=["critical", "high", "medium", "low", "none"],
+                        help="exit with code 1 if a finding at this severity or above is found (default: none)")
+    parser.add_argument("--version", action="version", version=f"vibeaudit {__version__}")
     args = parser.parse_args(argv)
     if not args.url and not args.local:
-        parser.error("give a URL or --local PATH")
+        parser.error("give a URL or a folder")
+    if not args.local and os.path.isdir(args.url):  # `vibeaudit .`
+        args.local = args.url
+    if args.out:
+        try:  # before a scan that takes a minute, not after
+            open(args.out, "a", encoding="utf-8").close()
+        except OSError as exc:
+            print(f"Can't write to {args.out}: {exc.strerror}", file=sys.stderr)
+            return 2
 
     # Dev-only escape hatch for scanning sites on localhost. Never set in production.
     allow_private = os.environ.get("VIBEAUDIT_ALLOW_PRIVATE") == "1"
-    if sys.platform == "win32":
-        sys.stdout.reconfigure(encoding="utf-8")
+    _progress(f"Scanning {args.local or args.url}")
     try:
         if args.local:
             report = asyncio.run(scan_local(args.local))
@@ -174,4 +222,4 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
     else:
         print_report(report, color=sys.stdout.isatty())
-    return 0
+    return 1 if fails(report, args.fail_on) else 0

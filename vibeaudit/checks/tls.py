@@ -28,7 +28,7 @@ async def check_certificate(host: str, port: int = 443, *, allow_private: bool =
     except ssl.SSLCertVerificationError as exc:
         reason = exc.verify_message or "verification failed"
         return [make("tls.invalid_cert", location=f"https://{host}", reason=reason)], []
-    except (OSError, asyncio.TimeoutError) as exc:
+    except (OSError, asyncio.TimeoutError):
         return [], []  # unreachable on 443: the main fetch reports reachability
 
     try:

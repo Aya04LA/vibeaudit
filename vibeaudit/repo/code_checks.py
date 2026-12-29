@@ -7,7 +7,7 @@ import posixpath
 import re
 
 from ..findings import RULES, Finding, make, secret_name
-from ..secretpatterns import JWT_RE, PATTERNS, jwt_claims, mask
+from ..secretpatterns import JWT_RE, jwt_claims, mask, matches
 
 ENV_FILE_RE = re.compile(r"(^|/)\.env(\.[\w.-]+)?$")
 ENV_TEMPLATE_RE = re.compile(r"\.(example|sample|template|dist|defaults?)$|\.env\.(test|ci)$", re.I)
@@ -52,13 +52,15 @@ def is_env_file(path: str) -> bool:
 
 
 SECRET_KEY_NAME_RE = re.compile(
-    r"SECRET|PASSWORD|PASSWD|_PASS$|^PASS$|TOKEN|API_?KEY|PRIVATE|CREDENTIAL|SALT|SIGNING|_KEY$|^KEY$", re.I
+    r"SECRET|PASSWORD|PASSWD|_PASS$|^PASS$|TOKEN(?!IZ|S$|S?_(?:LIMIT|COUNT|MODEL|TTL|EXP))|API_?KEY|PRIVATE|CREDENTIAL|SALT|SIGNING|_KEY$|^KEY$", re.I
 )
+LOCAL_URL_RE = re.compile(r"@(localhost|127\.[\d.]+|0\.0\.0\.0|host\.docker\.internal)(:|/|$)", re.I)
 URL_CREDENTIALS_RE = re.compile(r"^[a-z][\w+.-]*://[^:/@\s]*:([^@\s]+)@", re.I)
 
 PLACEHOLDER_RE = re.compile(
-    r"^(change[-_]?(this|me|it)|your[-_]|xx+|\*+|<.*>|\$\{.*\}|\{\{.*\}\}|replace[-_]?me|placeholder|example|"
-    r"dummy|test|todo|secret|password|insert[-_]|enter[-_]|put[-_]|sk_test_x+|none|null|undefined)",
+    r"^(change[-_]?(this|me|it)|your[-_]|xx+|\*+|<.*>|\$\{.*\}|\{\{.*\}\}|replace[-_]?(me|with)|placeholder|example|"
+    r"dummy|todo|insert[-_]|enter[-_]|put[-_]|sk_test_x+|"
+    r"(my[-_]?)?(super[-_]?)?(test|secret|password|none|null|undefined)([-_]?(key|token|value))?\d{0,4}$)|[-_]here$",
     re.I,
 )
 
@@ -82,6 +84,8 @@ def env_value_is_secret(key: str, value: str) -> bool:
     creds = URL_CREDENTIALS_RE.match(value)
     if creds:
         password = creds.group(1)
+        if LOCAL_URL_RE.search(value):
+            return False
         return len(password) >= 4 and not PLACEHOLDER_RE.match(password)
     if len(value) < 8 or re.fullmatch(r"true|false|\d+(\.\d+)?", value, re.I) or re.match(r"https?://", value):
         return False
@@ -110,15 +114,29 @@ def secret_severity(secret_rule_id: str) -> str:
     return RULES[secret_rule_id].severity
 
 
+KEY_MATERIAL_RE = re.compile(r"[A-Za-z0-9+/=]{20,64}")
+IGNORE_MARK = "vibeaudit:ignore"
+
+
+def _ignored(text: str, pos: int) -> bool:
+    """A comment with `vibeaudit:ignore` on the same line marks a key as known and harmless (a test fixture)."""
+    end = text.find("\n", pos)
+    return IGNORE_MARK in text[text.rfind("\n", 0, pos) + 1 : end if end >= 0 else len(text)]
+
+
 def find_secrets(text: str) -> list[tuple[str, str, int, dict]]:
     """Return (rule_id, value, line_no, extra) for every secret in `text`."""
     hits = []
-    for rule_id, pattern in PATTERNS:
-        for m in pattern.finditer(text):
-            hits.append((rule_id, m.group(0), text.count("\n", 0, m.start()) + 1, {}))
+    for rule_id, value, pos in matches(text):
+        if _ignored(text, pos):
+            continue
+        if rule_id == "secret.private_key":  # the header is the same for every key: tell them apart by what follows
+            if material := KEY_MATERIAL_RE.search(text, pos + len(value), pos + len(value) + 300):
+                value += "\n" + material.group(0)
+        hits.append((rule_id, value, text.count("\n", 0, pos) + 1, {}))
     for m in JWT_RE.finditer(text):
         claims = jwt_claims(m.group(0))
-        if claims and claims.get("role") == "service_role":
+        if claims and claims.get("role") == "service_role" and not _ignored(text, m.start()):
             hits.append(("secret.supabase_service_role", m.group(0), text.count("\n", 0, m.start()) + 1, {}))
     return hits
 
@@ -132,6 +150,8 @@ def secret_finding(rule_id: str, value: str, location: str, *, history_commit: s
         f = make("repo.secret_in_code", location=location, name=name, path=path,
                  evidence={"match": mask(value), "type": rule_id})
     f.severity = secret_severity(rule_id)
+    if rule_id in ("secret.google_api_key", "secret.twilio"):  # often public on purpose: "rotate it now" would be wrong
+        f.explanation, f.fix = RULES[rule_id].explanation, RULES[rule_id].fix
     return f
 
 

@@ -1,14 +1,16 @@
 """PR bot: diff-only findings, line mapping, GitHub publishing (mocked API)."""
 
 import json
+import re
 
 import httpx
 import pytest
 
 from vibeaudit import cli
-from vibeaudit.github_pr import MARKER, annotations, fingerprint, publish, sanitize, summary_markdown
+from vibeaudit.github_pr import MARKER, annotations, fingerprint, inline_body, publish, sanitize, summary_markdown
 from vibeaudit.repo.git import GitError, Repo
-from vibeaudit.repo.pr import fails, scan_pr
+from vibeaudit.findings import fails
+from vibeaudit.repo.pr import scan_pr
 from vibeaudit.repo.registry import PackageInfo
 
 from .conftest import STRIPE_LIVE, fake
@@ -176,7 +178,7 @@ async def test_republish_updates_summary_and_skips_already_posted_lines(pr_repor
     inline = [f for f in pr_report["findings"] if "pr_path" in f]
     already = inline[0]
     gh = FakeGitHub(
-        issue_comments=[{"id": 99, "body": MARKER + " old"}],
+        issue_comments=[{"id": 99, "body": MARKER + " old", "user": {"login": "github-actions[bot]", "type": "Bot"}}],
         review_comments=[{"body": f"x <!-- vibeaudit:fp={fingerprint(already)} -->"}],
     )
     await publish(pr_report, env=actions_env(tmp_path), transport=httpx.MockTransport(gh.handler))
@@ -200,3 +202,76 @@ def test_cli_exit_codes(tmp_path, monkeypatch):
     assert cli.main(["pr", "--repo", str(d), "--base", "main", "--head", "feature"]) == 1
     assert cli.main(["pr", "--repo", str(d), "--base", "main", "--head", "feature", "--fail-on", "none"]) == 0
     assert cli.main(["pr", "--repo", str(d), "--base", "nope", "--head", "feature"]) == 2
+
+
+def finding(n=0, **kw):
+    return {"id": "x", "severity": "high", "title": f"Problem {n}", "explanation": "why", "fix": "how", "evidence": {},
+            "location": f"a{n}.ts:1", **kw}
+
+
+def report_of(*findings):
+    return {"findings": list(findings), "counts": {"high": len(findings)}, "notes": [], "head": "abc1234def"}
+
+
+def test_names_from_the_pr_cannot_add_links_images_or_columns():
+    evil = finding(title="a | b ![x](https://evil.example/i.png) [click](https://evil.example)\n| fake | row |", location="x|y`.ts:1")
+    table = [line for line in summary_markdown(report_of(evil)).splitlines() if line.startswith("| ")]
+    assert len(table) == 2  # header and one row
+    assert len(re.findall(r"(?<!\\)\|", table[1])) == 4
+    assert "](" not in summary_markdown(report_of(evil)) + inline_body(evil)
+
+
+def test_summary_always_fits_in_a_github_comment():
+    big = report_of(*(finding(n, explanation="e" * 2900, fix="f" * 2900) for n in range(200)))
+    text = summary_markdown(big, explain_all=True)
+    assert len(text) < 65_536 and "150 more" in text
+
+
+def test_ai_findings_are_labelled_everywhere():
+    f = finding(evidence={"source": "ai", "confidence": "high", "snippet": "a  b"})
+    assert "🤖 AI: Problem" in summary_markdown(report_of(f)) and "AI review" in annotations(report_of(f))[0]
+    assert fingerprint(f) == fingerprint({**f, "title": "Worded differently"})
+    assert fingerprint(f) != fingerprint({**f, "evidence": {**f["evidence"], "snippet": "c"}})
+
+
+async def test_job_summary_explains_what_inline_comments_would(pr_report, tmp_path):
+    await publish(pr_report, env=actions_env(tmp_path), transport=httpx.MockTransport(FakeGitHub(status=403).handler))
+    assert (tmp_path / "summary.md").read_text(encoding="utf-8").count("How to fix") == len(pr_report["findings"])
+
+
+async def test_somebody_elses_comment_with_our_marker_is_left_alone(pr_report, tmp_path):
+    theirs = {"id": 5, "body": MARKER + " hi", "user": {"login": "mallory", "type": "User"}}
+    quoted = {"id": 6, "body": "> " + MARKER, "user": {"login": "github-actions[bot]", "type": "Bot"}}
+    gh = FakeGitHub(issue_comments=[theirs, quoted])
+    await publish(pr_report, env=actions_env(tmp_path), transport=httpx.MockTransport(gh.handler))
+    assert not [c for c in gh.calls if c[0] == "PATCH"]
+
+
+async def test_one_refused_line_does_not_lose_the_other_comments(pr_report, tmp_path):
+    class Picky(FakeGitHub):
+        def handler(self, request):
+            body = json.loads(request.content) if request.content else {}
+            if request.url.path.endswith("/reviews") or body.get("path") == "src/ai.ts":
+                self.calls.append((request.method, request.url.path, body))
+                return httpx.Response(422, json={})
+            return super().handler(request)
+
+    gh = Picky()
+    [message] = await publish(pr_report, env=actions_env(tmp_path), transport=httpx.MockTransport(gh.handler))
+    inline = sum("pr_path" in f for f in pr_report["findings"])
+    assert f"posted {inline - 1} new" in message
+
+
+async def test_github_being_down_does_not_hide_the_result(pr_report, tmp_path):
+    def down(request):
+        raise httpx.ConnectError("no")
+
+    [message] = await publish(pr_report, env=actions_env(tmp_path), transport=httpx.MockTransport(down))
+    assert "Couldn't reach" in message
+
+
+async def test_at_most_30_inline_comments_at_a_time(tmp_path):
+    many = report_of(*(finding(n, pr_path=f"a{n}.ts", pr_line=1) for n in range(40)))
+    gh = FakeGitHub()
+    await publish(many, env=actions_env(tmp_path), transport=httpx.MockTransport(gh.handler))
+    assert len(next(b for m, p, b in gh.calls if p.endswith("/reviews"))["comments"]) == 30

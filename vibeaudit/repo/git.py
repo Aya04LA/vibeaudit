@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -58,6 +59,10 @@ class TreeEntry:
     size: int
 
 
+def _subcommand(args: list[str]) -> str:
+    return args[2] if args[0] == "--git-dir" else args[0]
+
+
 async def _run(args: list[str], *, timeout: float = GIT_TIMEOUT_S, stdin: bytes | None = None) -> bytes:
     proc = await asyncio.create_subprocess_exec(
         "git", *_SAFE_CONFIG, *args,
@@ -69,11 +74,13 @@ async def _run(args: list[str], *, timeout: float = GIT_TIMEOUT_S, stdin: bytes 
     try:
         out, err = await asyncio.wait_for(proc.communicate(stdin), timeout=timeout)
     except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
-        raise GitError(f"git {args[0]} timed out") from None
+        raise GitError(f"git {_subcommand(args)} timed out") from None
+    finally:
+        if proc.returncode is None:  # timed out, or the scan was cancelled: don't leave git running
+            proc.kill()
+            await proc.wait()
     if proc.returncode != 0:
-        raise GitError(err.decode(errors="replace").strip() or f"git {args[0]} failed")
+        raise GitError(err.decode(errors="replace").strip() or f"git {_subcommand(args)} failed")
     return out
 
 
@@ -159,40 +166,45 @@ class Repo:
             pos += size + 1  # content is followed by a newline
         return blobs
 
-    async def added_lines(self, *, max_commits: int, max_bytes: int) -> AsyncIterator[tuple[str, str, str]]:
-        """Yield (commit, path, line) for every line ever added on any branch.
+    async def added_lines(self, *, max_commits: int, max_bytes: int, revs: tuple[str, ...] = ("--all",)
+                          ) -> AsyncIterator[tuple[str, str, str]]:
+        """Yield (commit, path, line) for every line ever added on any branch (or in `revs`).
 
-        Streams `git log -p` so huge histories don't sit in memory. Stops early
-        at `max_bytes` of diff output; callers report partial coverage.
+        Streams `git log -p` so huge histories don't sit in memory. Stops early at
+        `max_bytes` of diff output or `max_commits`, and sets `history_truncated`
+        whenever anything was left out, so callers can report partial coverage.
         """
+        count = int((await self.git("rev-list", "--count", *revs)).strip() or 0)
+        self.history_truncated = count > max_commits
         proc = await asyncio.create_subprocess_exec(
             "git", *_SAFE_CONFIG, "--git-dir", self.git_dir,
-            "log", "--all", "-p", "-U0", "--no-color", "--no-ext-diff", "--no-textconv",
-            "--format=%x00COMMIT %H", f"--max-count={max_commits}",
+            # remerge: what a merge commit itself changed, compared with git's own automatic merge.
+            "log", "-p", *DIFF_ARGS, "--diff-merges=remerge", "--format=%x00COMMIT %H",
+            f"--max-count={max_commits}", *revs, *NOT_BINARY,
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, env=_env(), limit=4 * 1024 * 1024,
+            stderr=asyncio.subprocess.DEVNULL, env=_env(),
         )
-        commit, path, read = "", "", 0
+        parser, commit, read = DiffParser(), "", 0
         try:
             assert proc.stdout is not None
-            while True:
-                try:
-                    raw = await asyncio.wait_for(proc.stdout.readline(), timeout=GIT_TIMEOUT_S)
-                except (asyncio.TimeoutError, ValueError):  # ValueError: a single line over `limit`
-                    break
-                if not raw:
+            async for raw in _lines(proc.stdout):
+                if raw is None:
+                    self.history_truncated = True
                     break
                 read += len(raw)
                 if read > max_bytes:
                     self.history_truncated = True
                     break
-                line = raw.decode("utf-8", "replace").rstrip("\r\n")
-                if line.startswith("\0COMMIT "):
-                    commit = line[8:]
-                elif line.startswith("+++ "):
-                    path = line[6:] if line.startswith("+++ b/") else ""
-                elif line.startswith("+") and path:
-                    yield commit, path, line[1:]
+                if not parser.in_hunk and raw.startswith(b"\0COMMIT "):
+                    commit = raw[8:].decode().strip()
+                    parser.path = ""
+                    continue
+                hit = parser.feed(raw)
+                if hit and hit[0] == "+":
+                    yield commit, parser.path, hit[2]
+            else:
+                if await proc.wait() != 0:
+                    self.history_truncated = True
         finally:
             if proc.returncode is None:
                 proc.kill()
@@ -220,35 +232,138 @@ class Repo:
         parts = [p.decode("utf-8", "replace") for p in out.split(b"\0") if p]
         return [(parts[i][0], parts[i + 1]) for i in range(0, len(parts) - 1, 2)]
 
-    async def added_lines_between(self, base: str, head: str) -> dict[str, list[tuple[int, str]]]:
-        """path -> [(line number in head, text)] for lines the diff adds."""
-        out = await self.git("diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
-                             "--end-of-options", self._commit(base), self._commit(head), timeout=GIT_TIMEOUT_S * 2)
-        return parse_added_lines(out.decode("utf-8", "replace"))
+    async def diff_lines(self, base: str, head: str) -> Diff:
+        """The lines a diff adds and removes, with their line numbers."""
+        out = await self.git("diff", *DIFF_ARGS, "--end-of-options", self._commit(base), self._commit(head),
+                             *NOT_BINARY, timeout=GIT_TIMEOUT_S * 2)
+        return parse_diff(out)
+
+    async def contains(self, ref: str, text: str) -> bool:
+        """Is `text` anywhere in the files at `ref`? Passed on stdin, so a key never shows up in `ps`."""
+        needle = text.rsplit("\n", 1)[-1]  # a private key's header is the same for every key: look for its content
+        if not needle.strip():
+            return False
+        try:
+            await self.git("grep", "-a", "-q", "-F", "-f", "-", self._commit(ref), stdin=needle.encode() + b"\n")
+            return True
+        except GitError:  # exit code 1: no match
+            return False
 
     async def commit_count(self) -> int:
         out = await self.git("rev-list", "--all", "--count")
         return int(out.strip() or 0)
 
 
-HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+MAX_LINE_BYTES = 8 * 1024 * 1024
 
 
-def parse_added_lines(diff: str) -> dict[str, list[tuple[int, str]]]:
-    added: dict[str, list[tuple[int, str]]] = {}
-    path, line_no = "", 0
-    for line in diff.splitlines():
-        if line.startswith("+++ "):
-            path = line[6:] if line.startswith("+++ b/") else ""
-        elif line.startswith("@@"):
-            m = HUNK_RE.match(line)
-            line_no = int(m.group(1)) if m else 0
-        elif line.startswith("+") and path:
-            added.setdefault(path, []).append((line_no, line[1:]))
-            line_no += 1
-        elif line.startswith(" "):
-            line_no += 1
-    return added
+async def _lines(stream: asyncio.StreamReader) -> AsyncIterator[bytes | None]:
+    """Lines of any length, split on \\n only; the tail of a line over MAX_LINE_BYTES is dropped.
+    Yields None if git stops answering."""
+    parts: list[bytes] = []
+    size = 0
+    while True:
+        try:
+            chunk = await asyncio.wait_for(stream.read(1 << 18), timeout=GIT_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            yield None
+            return
+        if not chunk:
+            if parts:
+                yield b"".join(parts)
+            return
+        first, *others = chunk.split(b"\n")
+        if size < MAX_LINE_BYTES:
+            parts.append(first)
+            size += len(first)
+        if others:
+            yield b"".join(parts)
+            for line in others[:-1]:
+                yield line
+            parts, size = [others[-1]], len(others[-1])
+
+
+# --text: a `.gitattributes` in the scanned repo ("* -diff", "*.sql binary") must not be able to hide lines.
+DIFF_ARGS = ("--text", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+             "--src-prefix=a/", "--dst-prefix=b/")
+_BINARY = ("png jpg jpeg gif webp ico bmp tif tiff pdf zip gz tgz bz2 xz 7z rar jar war woff woff2 ttf otf eot mp3 mp4 "
+           "mov avi webm wav ogg flac exe dll so dylib class pyc wasm psd").split()
+NOT_BINARY = ("--", ".", *(f":(exclude,icase)*.{ext}" for ext in _BINARY))
+HUNK_RE = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+@dataclass
+class Diff:
+    added: dict[str, list[tuple[int, str]]]  # path -> [(line number in the new file, text)]
+    removed: dict[str, list[tuple[int, str]]]  # path -> [(line number in the old file, text)]
+
+
+def decode_text(data: bytes) -> str:
+    """File content as text. A byte order mark or stray zero bytes must not make a file look 'binary' and go unread."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", "replace")
+    return data.replace(b"\0", b"").decode("utf-8", "replace").lstrip("\ufeff")
+
+
+def _decode(raw: bytes) -> str:
+    # UTF-16 files (PowerShell's `>` writes them) are ASCII with zero bytes in between.
+    return raw.replace(b"\0", b"").decode("utf-8", "replace").lstrip("\ufeff\ufffd").rstrip("\r")
+
+
+def _diff_path(raw: bytes) -> str:
+    """'b/src/my file.ts\\t' or '"b/quo\\"te.ts"' -> the real path. Empty for /dev/null."""
+    if raw.startswith(b'"'):
+        body = raw[1 : raw.rindex(b'"')].decode("utf-8", "surrogateescape")
+        raw = b"".join(
+            bytes([int(m[1], 8)]) if m[1] else bytes([_ESCAPES[m[2]]]) if m[2] else m[0].encode("utf-8", "surrogateescape")
+            for m in re.finditer(r'\\([0-7]{3})|\\([abtnvfr"\\])|[^\\]+', body))
+    else:
+        raw = raw.rstrip(b"\r").removesuffix(b"\t")  # git marks the end of a name with spaces with a tab
+    return raw[2:].decode("utf-8", "replace") if raw[:2] in (b"a/", b"b/") else ""
+
+
+class DiffParser:
+    """Reads a -U0 diff line by line. Counting the lines each hunk announces (instead of
+    looking at prefixes) means file content such as '++ b/x' can't pass for a file header."""
+
+    def __init__(self) -> None:
+        self.path, self._old_path = "", ""
+        self._minus = self._plus = self._old_no = self._new_no = 0
+
+    @property
+    def in_hunk(self) -> bool:
+        return bool(self._minus or self._plus)
+
+    def feed(self, raw: bytes) -> tuple[str, int, str] | None:
+        """('+' or '-', line number, text) for a changed line, else None."""
+        if self._minus and raw.startswith(b"-"):
+            self._minus -= 1
+            self._old_no += 1
+            return "-", self._old_no - 1, _decode(raw[1:])
+        if self._plus and raw.startswith(b"+"):
+            self._plus -= 1
+            self._new_no += 1
+            return "+", self._new_no - 1, _decode(raw[1:])
+        if raw.startswith(b"\\"):  # "\\ No newline at end of file"
+            return None
+        if m := HUNK_RE.match(raw):
+            self._old_no, self._new_no = int(m[1]), int(m[3])
+            self._minus, self._plus = int(m[2] or 1), int(m[4] or 1)
+        elif raw.startswith(b"--- "):
+            self._old_path = _diff_path(raw[4:])
+        elif raw.startswith(b"+++ "):
+            self.path = _diff_path(raw[4:]) or self._old_path
+        return None
+
+
+def parse_diff(diff: bytes) -> Diff:
+    out, parser = Diff({}, {}), DiffParser()
+    for raw in diff.split(b"\n"):
+        if hit := parser.feed(raw):
+            side = out.added if hit[0] == "+" else out.removed
+            side.setdefault(parser.path, []).append(hit[1:])
+    return out
 
 
 GITHUB_RE = re.compile(r"^(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9-]{1,39})/([A-Za-z0-9._-]{1,100}?)(?:\.git)?/?(?:[#?].*)?$")
@@ -267,3 +382,24 @@ def parse_github_url(url: str) -> tuple[str, str] | None:
     if name in (".", "..") or name.endswith(".git") and name[:-4] in (".", ".."):
         return None
     return owner, name.removesuffix(".git")
+
+
+def find_git_dir(path: str) -> str | None:
+    """The git folder of a checkout, of any folder inside it, of a worktree, or of a bare repository."""
+    path = os.path.abspath(path)
+    try:
+        out = subprocess.run(["git", *_SAFE_CONFIG, "-C", path, "rev-parse", "--absolute-git-dir"],
+                             capture_output=True, env=_env(), timeout=GIT_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return out.stdout.decode(errors="replace").strip() or None if out.returncode == 0 else None
+
+
+def uncommitted_files(path: str) -> int:
+    """How many files in this checkout differ from the last commit (new files included)."""
+    try:
+        out = subprocess.run(["git", *_SAFE_CONFIG, "--no-optional-locks", "-C", path, "status", "--porcelain", "--ignore-submodules=all"],
+                             capture_output=True, env=_env(), timeout=GIT_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired):
+        return 0
+    return len(out.stdout.splitlines()) if out.returncode == 0 else 0

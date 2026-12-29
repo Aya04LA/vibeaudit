@@ -2,7 +2,7 @@
 
 Keeping titles/explanations/fixes in one catalog (instead of scattered through
 the checks) means the report wording is reviewable in one place, and the same
-IDs can later drive the repo scanner and the paid AI explanations.
+IDs can later drive the repo scanner.
 """
 
 from __future__ import annotations
@@ -78,7 +78,9 @@ RULES: dict[str, Rule] = {
     "secret.slack_token": _secret("Slack token", "high", "It can read or post messages in your Slack workspace."),
     "secret.slack_webhook": _secret("Slack webhook URL", "medium", "Anyone can post messages into your Slack channel."),
     "secret.sendgrid": _secret("SendGrid API key", "critical", "It can send email as your domain, which is a gift to phishers and will get your domain blocklisted."),
-    "secret.twilio": _secret("Twilio API key", "high", "It can send SMS or make calls billed to you."),
+    "secret.twilio": _secret(
+        "Twilio API key ID", "low",
+        "It only identifies a key: it does nothing without the matching secret, so check that the secret isn't nearby."),
     "secret.mailgun": _secret("Mailgun API key", "high", "It can send email as your domain."),
     "secret.private_key": _secret("private key", "critical", "Private keys are meant to never leave your server; whatever it signs or decrypts is compromised."),
     "secret.supabase_service_role": _secret(
@@ -89,6 +91,17 @@ RULES: dict[str, Rule] = {
         "Supabase secret key", "critical",
         "Supabase secret keys bypass Row Level Security: anyone can read, change or delete every row in your database.",
     ),
+    "secret.stripe_webhook": _secret("Stripe webhook secret", "high", "Anyone can forge payment events that your app will believe."),
+    "secret.openrouter": _secret("OpenRouter API key", "critical", "People can run up your bill using your account; leaked keys are harvested by bots within minutes."),
+    "secret.xai": _secret("xAI API key", "critical", "People can run up your bill using your account."),
+    "secret.replicate": _secret("Replicate API token", "high", "People can run models billed to your account."),
+    "secret.gitlab_token": _secret("GitLab token", "critical", "It can give access to your repositories, including private code."),
+    "secret.npm_token": _secret("npm token", "critical", "It can publish new versions of your packages, which then run on other people's machines."),
+    "secret.aws_secret_key": _secret("AWS secret access key", "critical", "Together with its key ID, it gives access to your AWS account."),
+    "secret.resend": _secret("Resend API key", "high", "It can send email as your domain."),
+    "secret.supabase_access_token": _secret("Supabase access token", "critical", "It manages your Supabase projects: settings, keys and databases."),
+    "secret.google_oauth": _secret("Google OAuth client secret", "high", "It lets others pretend to be your app when people sign in with Google."),
+    "secret.database_url": _secret("database password", "critical", "Anyone who can reach the database can read and change everything in it."),
     "secret.google_api_key": Rule(
         severity="low",
         category="security",
@@ -125,8 +138,7 @@ RULES: dict[str, Rule] = {
         ),
         fix=(
             "In the Supabase dashboard, open Table Editor and confirm RLS is enabled on every table, and that "
-            "each policy restricts rows to their owner (e.g. `auth.uid() = user_id`). Verify ownership of "
-            "this site to let us test this for you."
+            "each policy restricts rows to their owner (e.g. `auth.uid() = user_id`)."
         ),
     ),
     "backend.firebase": Rule(
@@ -510,6 +522,14 @@ RULES.update({
         fix="Remove them with `git rm -r --cached` and add the folder to `.gitignore`.",
     ),
 })
+
+
+def fails(report: dict, threshold: str) -> bool:
+    """Does the report contain a finding at or above `threshold` ('none' never fails)?"""
+    if threshold == "none":
+        return False
+    limit = SEVERITIES.index(threshold)
+    return any(SEVERITIES.index(f["severity"]) <= limit for f in report["findings"])
 
 
 def secret_name(secret_rule_id: str) -> str:

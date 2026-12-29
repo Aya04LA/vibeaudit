@@ -29,7 +29,10 @@ async def _is_real_map(client: SafeClient, url: str) -> int | None:
     except (httpx.HTTPError, BlockedTarget):
         return None
     head = res.text.lstrip()
-    if res.status != 200 or not head.startswith("{") or '"mappings"' not in head:
+    # Look for the keys every map starts with. `mappings` comes last in the ones Vite writes,
+    # past the part we download.
+    is_map = '"version"' in head and ('"sources"' in head or '"sections"' in head) or '"mappings"' in head
+    if res.status != 200 or not head.startswith("{") or not is_map:
         return None
     m = re.search(r'"sources"\s*:\s*\[(.*?)\]', head, re.S)
     return len(re.findall(r'"(?:[^"\\]|\\.)*"', m.group(1))) if m else 0

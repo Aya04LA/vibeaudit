@@ -1,7 +1,10 @@
 [project]
 name = "vibeaudit"
-version = "0.1.0"
-description = "Passive security scanner for vibe-coded websites"
+version = "1.0.2"
+description = "Security checks for AI-built apps: pull requests, repositories and live websites"
+readme = "README.md"
+keywords = ["security", "supabase", "secrets", "github-action", "vibe-coding"]
+urls = { Repository = "https://github.com/Aya04LA/vibeaudit" }
 license = "Apache-2.0"
 requires-python = ">=3.12"
 # Core: enough for repo scans, PR checks and static site scans (keeps the GitHub Action install fast).
@@ -15,7 +18,7 @@ dependencies = [
 site = ["playwright>=1.48"]  # headless-browser rendering for site scans
 api = ["fastapi>=0.110", "uvicorn>=0.30"]
 ai = ["anthropic>=1.12"]  # Claude review layer (vibeaudit pr --ai)
-dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.8"]
 
 [project.scripts]
 vibeaudit = "vibeaudit.cli:main"
@@ -30,3 +33,11 @@ packages = ["vibeaudit", "vibeaudit.checks", "vibeaudit.repo", "vibeaudit.ai"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 130
+
+[tool.ruff.lint]
+select = ["E9", "F", "B"]
+ignore = ["B905", "B007", "B018"]

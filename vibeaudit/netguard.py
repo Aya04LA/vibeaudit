@@ -23,6 +23,10 @@ class BlockedTarget(Exception):
     """Raised when a URL/host is not allowed to be scanned."""
 
 
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+_AZURE_HOST = ipaddress.ip_address("168.63.129.16")  # public range, but it's the VM's own host
+
+
 def is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if isinstance(ip, ipaddress.IPv6Address):
         # ::ffff:127.0.0.1 and friends must be judged as the IPv4 address they wrap.
@@ -32,12 +36,22 @@ def is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
             return is_public_ip(ip.sixtofour)
         if ip.teredo is not None:
             return is_public_ip(ip.teredo[1])
+        # NAT64 and the old "IPv4-compatible" form also carry an IPv4 address in their last 32 bits.
+        if ip in _NAT64 or int(ip) >> 32 == 0:
+            return is_public_ip(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
+        if ip.is_site_local:
+            return False
+    elif ip == _AZURE_HOST:
+        return False
     return ip.is_global and not ip.is_multicast
 
 
 def check_url(url: str, *, allow_private: bool = False) -> tuple[str, str, int]:
     """Validate scheme/credentials/port. Returns (scheme, host, port)."""
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError as exc:
+        raise BlockedTarget(f"Invalid URL: {exc}") from None
     scheme = parts.scheme.lower()
     if scheme not in ("http", "https"):
         raise BlockedTarget(f"Only http/https URLs can be scanned (got {scheme or 'none'!r})")
@@ -62,6 +76,8 @@ async def resolve_public(host: str, port: int, *, allow_private: bool = False) -
         infos = await loop.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
         raise BlockedTarget(f"Could not resolve {host!r}: {exc.strerror}") from None
+    except UnicodeError:  # an empty label or one over 63 characters
+        raise BlockedTarget(f"{host!r} is not a valid host name") from None
 
     ips: list[str] = []
     for family, _, _, _, sockaddr in infos:

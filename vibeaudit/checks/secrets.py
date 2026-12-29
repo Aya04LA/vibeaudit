@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from ..collect import Snapshot
 from ..findings import Finding, make
-from ..secretpatterns import FIREBASE_RE, JWT_RE, PATTERNS, SUPABASE_URL_RE, jwt_claims, mask
+from ..secretpatterns import FIREBASE_RE, JWT_RE, SUPABASE_URL_RE, jwt_claims, mask, matches
 
 
 def _location(script_url: str) -> str:
@@ -31,9 +31,8 @@ def check(snap: Snapshot) -> tuple[list[Finding], list[str]]:
         findings.append(make(rule_id, location=_location(where), evidence={"match": mask(value), **extra}))
 
     for where, text in sources:
-        for rule_id, pattern in PATTERNS:
-            for m in pattern.finditer(text):
-                add(rule_id, m.group(0), where)
+        for rule_id, value, _ in matches(text):
+            add(rule_id, value, where)
 
         for m in JWT_RE.finditer(text):
             token = m.group(0)

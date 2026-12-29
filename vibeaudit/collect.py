@@ -12,6 +12,7 @@ Two passes:
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlsplit
@@ -30,6 +31,8 @@ MAX_TOTAL_SCRIPT_BYTES = 40 * 1024 * 1024
 MAX_BROWSER_REQUESTS = 200
 RENDER_TIMEOUT_S = 25
 SETTLE_MS = 2500
+BROWSER_TIMEOUT_S = 45  # the whole pass, whatever Chromium is stuck on
+DEAD_PORT = 9  # "discard": nothing listens there
 
 # Quoted relative/absolute paths ending in .js inside a JS bundle (lazy chunks).
 _CHUNK_RE = re.compile(r"""["'`]((?:\.{1,2}/|/)?[\w\-./]{1,200}?\.m?js)["'`]""")
@@ -82,14 +85,23 @@ def _script_refs(html: str, base_url: str) -> tuple[list[str], list[str]]:
     for tag in soup.find_all("script"):
         src = tag.get("src")
         if src:
-            external.append(urljoin(base_url, src))
+            external.append(_join(base_url, src))
         elif tag.string and tag.string.strip():
             inline.append(tag.string)
     for tag in soup.find_all("link", href=True):
         rel = {r.lower() for r in (tag.get("rel") or [])}
         if "modulepreload" in rel or ("preload" in rel and tag.get("as") == "script"):
-            external.append(urljoin(base_url, tag["href"]))
-    return external, inline
+            external.append(_join(base_url, tag["href"]))
+    return [u for u in external if u], inline
+
+
+def _join(base: str, ref: str) -> str:
+    try:
+        url = urljoin(base, ref)
+        urlsplit(url).port  # raises on `http://[bad` and `http://x:99999`
+        return url
+    except ValueError:
+        return ""
 
 
 def _chunk_refs(js: str, script_url: str) -> list[str]:
@@ -158,6 +170,13 @@ _DROP_RESP_HEADERS = {"content-encoding", "content-length", "transfer-encoding",
 
 async def collect_rendered(snap: Snapshot, client: SafeClient) -> None:
     try:
+        await asyncio.wait_for(_render(snap, client), timeout=BROWSER_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        snap.notes.append("The browser took too long on this page; analysed static HTML only.")
+
+
+async def _render(snap: Snapshot, client: SafeClient) -> None:
+    try:
         from playwright.async_api import Error as PlaywrightError
         from playwright.async_api import TimeoutError as PlaywrightTimeout
         from playwright.async_api import async_playwright
@@ -205,7 +224,9 @@ async def collect_rendered(snap: Snapshot, client: SafeClient) -> None:
             k = k.lower()
             if k in _DROP_RESP_HEADERS:
                 continue
-            resp_headers[k] = f"{resp_headers[k]}\n{v}" if k in resp_headers else v
+            # Chromium hangs on "\n" in a header, except in set-cookie, which can't be joined with commas.
+            sep = "\n" if k == "set-cookie" else ", "
+            resp_headers[k] = f"{resp_headers[k]}{sep}{v}" if k in resp_headers else v
         if req.resource_type == "script" and res.status == 200:
             snap.add_script(url, res.text, is_first_party(url, snap.site_host))
         await route.fulfill(status=res.status, headers=resp_headers, body=res.body)
@@ -213,7 +234,14 @@ async def collect_rendered(snap: Snapshot, client: SafeClient) -> None:
     try:
         async with async_playwright() as p:
             browser = await p.chromium.launch(
-                args=["--dns-prefetch-disable", "--disable-background-networking", "--no-pings"]
+                executable_path=os.environ.get("VIBEAUDIT_CHROMIUM") or None,  # use a Chromium that's already there
+                args=["--dns-prefetch-disable", "--disable-background-networking", "--no-pings",
+                      # WebRTC doesn't go through page routing. Allow it only through a proxy, and give
+                      # the browser a proxy that isn't there: nothing can leave except through us.
+                      # (Full Chrome and the headless shell each read their own spelling of this switch.)
+                      "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+                      "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                      f"--proxy-server=http://127.0.0.1:{DEAD_PORT}", "--proxy-bypass-list=<-loopback>"]
             )
             try:
                 context = await browser.new_context(

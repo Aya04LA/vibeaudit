@@ -49,7 +49,7 @@ def check_headers(
     csp = header_csp or meta_csp
     csp_ro = headers.get("content-security-policy-report-only")
     directives = _csp_directives(csp) if csp else {}
-    if not csp:
+    if not csp or not ({"script-src", "default-src"} & directives.keys()):  # e.g. only `upgrade-insecure-requests`
         f.append(make("header.csp_report_only" if csp_ro else "header.csp_missing", location=url))
     else:
         script_src = directives.get("script-src", directives.get("default-src", ""))
@@ -60,7 +60,8 @@ def check_headers(
 
     # Clickjacking
     header_directives = _csp_directives(header_csp) if header_csp else {}
-    if "frame-ancestors" not in header_directives and not headers.get("x-frame-options"):
+    if "frame-ancestors" not in header_directives and not re.match(
+            r"\s*(deny|sameorigin)\b", headers.get("x-frame-options", ""), re.I):
         f.append(make("header.clickjacking", location=url))
     else:
         passed.append("Clickjacking protection set")
@@ -95,7 +96,8 @@ def check_cookies(headers: httpx.Headers, *, is_https: bool, url: str) -> list[F
         except Exception:
             continue
         for name in jar:
-            session_like = bool(SESSION_COOKIE_RE.search(name))
+            # A CSRF cookie is copied into a header by the page's own JavaScript, so it can't be HttpOnly.
+            session_like = bool(SESSION_COOKIE_RE.search(name)) and not re.search(r"[xc]srf", name, re.I)
             if is_https and "secure" not in attrs:
                 finding = make("cookie.no_secure", location=url, name=name)
                 if not session_like:

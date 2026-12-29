@@ -1,6 +1,6 @@
 import httpx
 
-from vibeaudit.checks import headers, privacy, secrets
+from vibeaudit.checks import headers, privacy, secrets, sourcemaps
 from vibeaudit.collect import Snapshot
 from vibeaudit.findings import make
 from vibeaudit.safefetch import FetchResult
@@ -137,3 +137,53 @@ def test_critical_caps_overall_score():
     result = score([make("secret.stripe_live")])
     assert result["overall_score"] <= 40 and result["grade"] == "F"
     assert score([])["overall_score"] == 100
+
+
+def test_csp_without_a_script_rule_protects_nothing():
+    h = httpx.Headers({"content-security-policy": "upgrade-insecure-requests"})
+    assert "header.csp_missing" in ids(headers.check_headers(h, is_https=True, url=URL)[0])
+
+
+def test_only_real_x_frame_options_values_count():
+    for value, safe in (("DENY", True), ("SAMEORIGIN", True), ("ALLOWALL", False)):
+        found = ids(headers.check_headers(httpx.Headers({"x-frame-options": value}), is_https=True, url=URL)[0])
+        assert ("header.clickjacking" not in found) is safe
+
+
+def test_csrf_cookies_may_be_readable_by_scripts():
+    h = httpx.Headers([("set-cookie", "XSRF-TOKEN=abc; Secure; SameSite=Lax")])
+    assert "cookie.no_httponly" not in ids(headers.check_cookies(h, is_https=True, url=URL))
+
+
+def test_a_mobile_menu_is_not_a_phone_field():
+    findings, _, _ = privacy.check(snapshot('<body><input type="checkbox" id="mobile-menu-toggle"></body>'))
+    assert findings == []
+
+
+class _Files:
+    def __init__(self, body: bytes):
+        self.body = body
+
+    async def fetch(self, url, max_bytes=10**9, **kw):
+        return FetchResult(url, url, 200, httpx.Headers(), self.body[:max_bytes])
+
+
+async def test_big_source_maps_are_recognised_from_their_first_part():
+    big = b'{"version":3,"file":"a.js","sources":["src/App.tsx"],"sourcesContent":["' + b"x" * 600_000 + b'"],"mappings":"AAAA"}'
+    js = URL + "a.js"
+    snap = snapshot(scripts={js: "x\n//# sourceMappingURL=a.js.map"})
+    findings, _ = await sourcemaps.check(snap, _Files(big))
+    assert ids(findings) == {"sourcemap.exposed"}
+    findings, _ = await sourcemaps.check(snap, _Files(b'{"error": "not found"}'))
+    assert ids(findings) == set()
+
+
+def test_a_category_that_was_not_checked_has_no_score():
+    result = score([], not_checked=["privacy"])
+    assert result["categories"]["privacy"]["score"] is None and result["overall_score"] == 100
+
+
+def test_short_hsts_is_reported():
+    for age, short in ((300, True), (31_536_000, False)):
+        h = httpx.Headers({"strict-transport-security": f"max-age={age}"})
+        assert ("header.hsts_short" in ids(headers.check_headers(h, is_https=True, url=URL)[0])) is short

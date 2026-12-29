@@ -16,10 +16,10 @@ from urllib.parse import urljoin
 import httpcore
 import httpx
 
-from . import netguard
+from . import __version__, netguard
 from .netguard import BlockedTarget
 
-USER_AGENT = "VibeAudit/0.1 (passive security scan; reads only public content)"
+USER_AGENT = f"VibeAudit/{__version__} (passive security scan; reads only public content)"
 DEFAULT_MAX_BYTES = 5 * 1024 * 1024
 DEFAULT_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 

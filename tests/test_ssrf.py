@@ -75,3 +75,12 @@ async def test_body_size_capped(serve):
     async with SafeClient(allow_private=True) as c:
         res = await c.fetch(base + "/big.txt", max_bytes=1000)
     assert res.truncated and len(res.body) == 1000
+
+
+@pytest.mark.parametrize("ip", ["64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe", "::7f00:1", "fec0::1", "168.63.129.16"])
+def test_more_ways_to_write_an_internal_address(ip):
+    assert not netguard.is_public_ip(ipaddress.ip_address(ip))
+
+
+def test_nat64_of_a_public_address_is_public():
+    assert netguard.is_public_ip(ipaddress.ip_address("64:ff9b::808:808"))

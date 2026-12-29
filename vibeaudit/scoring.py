@@ -19,16 +19,18 @@ def grade(score: int) -> str:
     return "F"
 
 
-def score(findings: list[Finding]) -> dict:
+def score(findings: list[Finding], *, not_checked: list[str] = ()) -> dict:
+    """Categories in `not_checked` get no score and don't count: not looking isn't a perfect result."""
     categories = {}
     for cat in CATEGORIES:
         in_cat = [f for f in findings if f.category == cat]
         penalty = sum(PENALTY[f.severity] for f in in_cat)
         categories[cat] = {
-            "score": max(0, 100 - penalty),
+            "score": None if cat in not_checked else max(0, 100 - penalty),
             "counts": {s: sum(1 for f in in_cat if f.severity == s) for s in SEVERITIES},
         }
-    overall = round(sum(categories[c]["score"] * w for c, w in CATEGORY_WEIGHT.items()))
+    weights = {c: w for c, w in CATEGORY_WEIGHT.items() if c not in not_checked}
+    overall = round(sum(categories[c]["score"] * w for c, w in weights.items()) / sum(weights.values()))
     if any(f.severity == "critical" for f in findings):
         overall = min(overall, CAP_WITH_CRITICAL)
     elif any(f.severity == "high" for f in findings):

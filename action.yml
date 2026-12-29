@@ -13,7 +13,7 @@ inputs:
     description: Token used to comment on the pull request.
     default: ${{ github.token }}
   anthropic-api-key:
-    description: Optional. Enables the AI review for authorization/IDOR and similar bugs. Pass it from a repository secret (see examples/vibeaudit-pr.yml). PRs from forks never get secrets, so they get the standard checks only.
+    description: Optional. Enables the AI review for authorization/IDOR and similar bugs. Pass it from a repository secret (see examples/vibeaudit-pr.yml). The changed code is sent to Anthropic, with recognised keys masked. PRs from forks never get secrets, so they get the standard checks only.
     default: ""
   ai-model:
     description: Claude model for the AI review (default claude-opus-5-5; claude-sonnet-5-5 costs about half).
@@ -29,6 +29,9 @@ runs:
     - name: Install VibeAudit
       shell: bash
       env:
+        # The working directory is the pull request's code. Without this, Python would import
+        # a file from there named like one of our modules (`httpx.py`) and run it with our secrets.
+        PYTHONSAFEPATH: "1"
         ACTION_PATH: ${{ github.action_path }}
         WITH_AI: ${{ inputs.anthropic-api-key != '' }}
       run: |
@@ -60,6 +63,7 @@ runs:
     - name: Check the pull request
       shell: bash
       env:
+        PYTHONSAFEPATH: "1"  # never import code from the pull request, see above
         GITHUB_TOKEN: ${{ inputs.github-token }}
         BASE_SHA: ${{ github.event.pull_request.base.sha }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}

@@ -38,6 +38,11 @@ def normalize(name: str) -> str:
     return name.lower().replace("_", "-").replace(".", "-")
 
 
+def _same(a: str, b: str, ecosystem: str) -> bool:
+    # PyPI treats `a.b`, `a_b` and `a-b` as one package. npm doesn't: `socket-io` isn't `socket.io`.
+    return normalize(a) == normalize(b) if ecosystem != "npm" else a == b
+
+
 def edit_distance_le1(a: str, b: str) -> bool:
     """True if a and b differ by at most one insert/delete/substitute/adjacent swap."""
     if a == b:
@@ -62,7 +67,7 @@ def closest_popular(name: str, ecosystem: str) -> str | None:
     """The popular package `name` is one typo away from (but not equal to), if any."""
     pool = POPULAR_NPM if ecosystem == "npm" else POPULAR_PYPI
     n = normalize(name)
-    if len(n) < 5 or n in {normalize(p) for p in pool}:
+    if len(n) < 5 or is_popular(name, ecosystem):
         return None
     for p in sorted(pool):
         pn = normalize(p)
@@ -74,4 +79,4 @@ def closest_popular(name: str, ecosystem: str) -> str | None:
 
 def is_popular(name: str, ecosystem: str) -> bool:
     pool = POPULAR_NPM if ecosystem == "npm" else POPULAR_PYPI
-    return normalize(name) in {normalize(p) for p in pool}
+    return any(_same(name, p, ecosystem) for p in pool)

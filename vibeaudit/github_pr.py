@@ -22,20 +22,39 @@ ANNOTATION_LEVEL = {"critical": "error", "high": "error", "medium": "warning", "
 MAX_INLINE = 30
 
 
+MAX_COMMENT_CHARS = 60_000  # GitHub refuses comments over 65,536
+MAX_ROWS = 50
+
+
 def sanitize(text: str, limit: int = 3000) -> str:
-    """Neutralize HTML and @mentions so PR-controlled names can't ping people or hide content."""
+    """Neutralize HTML, @mentions, links, images and line breaks, so names chosen by the PR's
+    author can't ping people, hide content or pass off a link as ours."""
+    text = re.sub(r"\s+", " ", text)
+    text = text if len(text) <= limit else text[: limit - 1] + "…"
     text = text.replace("<", "&lt;").replace(">", "&gt;")
-    text = re.sub(r"@(?=[A-Za-z0-9-])", "@​", text)
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+    text = re.sub(r"@(?=[A-Za-z0-9-])", "@\u200b", text)
+    return re.sub(r"\](?=[(\[:])", "]\u200b", text)
+
+
+def _cell(text: str, limit: int) -> str:
+    """Text for a table cell: a `|` would start a new column, even inside backticks."""
+    return re.sub(r"\\*\|", r"\\|", sanitize(text, limit))
+
+
+def _is_ai(f: dict) -> bool:
+    return f["evidence"].get("source") == "ai"
 
 
 def fingerprint(f: dict) -> str:
-    key = f"{f['id']}|{f.get('pr_path') or f.get('location')}|{f['evidence'].get('match') or f['title']}"
+    what = f["evidence"].get("match") or f["title"]
+    if _is_ai(f):  # the model words its titles differently every time; the code it quotes stays the same
+        what = " ".join(str(f["evidence"].get("snippet") or what).split())
+    key = f"{f['id']}|{f.get('pr_path') or f.get('location')}|{what}"
     return hashlib.sha1(key.encode()).hexdigest()[:12]
 
 
 def _source_label(f: dict) -> str:
-    if f["evidence"].get("source") == "ai":
+    if _is_ai(f):
         confidence = sanitize(str(f["evidence"].get("confidence") or "medium"), 20)
         return f"VibeAudit AI review (confidence: {confidence}). Double-check before acting"
     return "VibeAudit"
@@ -48,36 +67,44 @@ def inline_body(f: dict) -> str:
     )
 
 
-def summary_markdown(report: dict) -> str:
+def summary_markdown(report: dict, *, explain_all: bool = False) -> str:
+    """`explain_all`: also explain findings that get an inline comment (for the job summary,
+    the only place to read them when the token can't comment)."""
     findings = report["findings"]
+    notes = "".join(f"\n> {sanitize(n, 500)}\n" for n in report.get("notes", [])[:20])
     if not findings:
-        body = "✅ **No new security issues in this pull request.**"
+        body = "✅ **No new security issues found in this pull request.**"
     else:
         counts = ", ".join(f"{n} {s}" for s, n in report["counts"].items() if n)
         rows = "\n".join(
-            f"| {BADGE[f['severity']]} | {sanitize(f['title'], 300)} | "
-            f"`{sanitize(f.get('location') or '-', 200).replace('`', '')}` |"
-            for f in findings
+            f"| {BADGE[f['severity']]} | {'🤖 AI: ' if _is_ai(f) else ''}{_cell(f['title'], 300)} | "
+            f"`{_cell((f.get('location') or '-').replace('`', ''), 200)}` |"
+            for f in findings[:MAX_ROWS]
         )
+        more = f"\n\n…and {len(findings) - MAX_ROWS} more, less severe." if len(findings) > MAX_ROWS else ""
         body = (
             f"**VibeAudit found {len(findings)} new issue{'s' if len(findings) != 1 else ''} in this PR** ({counts}).\n\n"
-            f"| Severity | Issue | Where |\n|---|---|---|\n{rows}\n\n"
-            "Issues on changed lines are explained in the inline comments."
+            f"| Severity | Issue | Where |\n|---|---|---|\n{rows}{more}"
         )
-        details = "\n\n".join(
-            f"<details><summary>{BADGE[f['severity']]}: {sanitize(f['title'], 300)}</summary>\n\n"
-            f"{sanitize(f['explanation'])}\n\n**How to fix:** {sanitize(f['fix'])}\n</details>"
-            for f in findings if "pr_path" not in f
-        )
-        if details:
-            body += "\n\n" + details
-    notes = "".join(f"\n> {sanitize(n, 500)}" for n in report.get("notes", []))
+        if any(_is_ai(f) for f in findings):
+            body += "\n\n🤖 marks what the AI review reported: double-check those before acting."
+        if not explain_all and any("pr_path" in f for f in findings):
+            body += "\n\nIssues on changed lines are explained in the inline comments."
+        for f in findings:
+            if "pr_path" in f and not explain_all:
+                continue
+            details = (f"\n\n<details><summary>{BADGE[f['severity']]}: {sanitize(f['title'], 300)}</summary>\n\n"
+                       f"{sanitize(f['explanation'])}\n\n**How to fix:** {sanitize(f['fix'])}\n</details>")
+            if len(body) + len(details) + len(notes) > MAX_COMMENT_CHARS:
+                body += "\n\nThe other explanations don't fit here: run `vibeaudit pr` on your machine to read them all."
+                break
+            body += details
     return (
         f"{MARKER}\n### 🛡️ VibeAudit security check\n\n{body}\n{notes}\n\n"
         f"<sub>Checks only what this PR changes: leaked keys, public env vars, fake/typo packages, "
         f"vulnerable dependencies, Supabase RLS and Firebase rules"
         f"{', plus an AI review for authorization and access-control bugs' if report.get('ai') else ''}. "
-        f"Commit {report['head'][:7]}.</sub>"
+        f"It can miss things. Commit {report['head'][:7]}.</sub>"
     )
 
 
@@ -96,7 +123,7 @@ def annotations(report: dict) -> list[str]:
     out = []
     for f in report["findings"]:
         level = ANNOTATION_LEVEL[f["severity"]]
-        props = [f"title={_escape_prop('VibeAudit: ' + f['title'])}"]
+        props = [f"title={_escape_prop(('VibeAudit AI review: ' if _is_ai(f) else 'VibeAudit: ') + f['title'])}"]
         if "pr_path" in f:
             props = [f"file={_escape_prop(f['pr_path'])}", f"line={f['pr_line']}"] + props
         out.append(f"::{level} {','.join(props)}::{_escape_data(f['explanation'] + ' Fix: ' + f['fix'])}")
@@ -107,6 +134,7 @@ class GitHub:
     def __init__(self, token: str, repo: str, api_url: str = "https://api.github.com",
                  transport: httpx.AsyncBaseTransport | None = None) -> None:
         self.repo = repo
+        self._login: str | None = None
         self.client = httpx.AsyncClient(
             base_url=api_url.rstrip("/"),
             headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
@@ -129,9 +157,17 @@ class GitHub:
             page += 1
         return items
 
+    async def _is_mine(self, comment: dict) -> bool:
+        """Did this token write `comment`? Anyone can paste our marker into theirs."""
+        user = comment.get("user") or {}
+        if self._login is None:
+            res = await self.client.get("/user")  # personal tokens only: the workflow's own token gets a 403
+            self._login = (res.json().get("login") or "") if res.status_code == 200 else ""
+        return user.get("login") == self._login if self._login else user.get("type") == "Bot"
+
     async def upsert_summary(self, pr: int, body: str) -> None:
         for c in await self._paged(f"/repos/{self.repo}/issues/{pr}/comments"):
-            if MARKER in (c.get("body") or ""):
+            if (c.get("body") or "").startswith(MARKER) and await self._is_mine(c):
                 res = await self.client.patch(f"/repos/{self.repo}/issues/comments/{c['id']}", json={"body": body})
                 res.raise_for_status()
                 return
@@ -148,15 +184,22 @@ class GitHub:
         new = [f for f in findings if "pr_path" in f and fingerprint(f) not in existing][:MAX_INLINE]
         if not new:
             return 0
+        comments = [{"path": f["pr_path"], "line": f["pr_line"], "side": "RIGHT", "body": inline_body(f)} for f in new]
         res = await self.client.post(f"/repos/{self.repo}/pulls/{pr}/reviews", json={
             "commit_id": head_sha,
             "event": "COMMENT",
             "body": f"VibeAudit flagged {len(new)} line{'s' if len(new) != 1 else ''} in this PR.",
-            "comments": [{"path": f["pr_path"], "line": f["pr_line"], "side": "RIGHT", "body": inline_body(f)}
-                         for f in new],
+            "comments": comments,
         })
-        res.raise_for_status()
-        return len(new)
+        if res.status_code != 422:
+            res.raise_for_status()
+            return len(new)
+        # GitHub refuses the whole review if it dislikes one line: post them one by one instead.
+        posted = 0
+        for comment in comments:
+            res = await self.client.post(f"/repos/{self.repo}/pulls/{pr}/comments", json={"commit_id": head_sha, **comment})
+            posted += res.is_success
+        return posted
 
 
 def pr_number_from_event(event_path: str | None) -> int | None:
@@ -178,7 +221,7 @@ async def publish(report: dict, *, env: dict[str, str] | None = None,
     summary = summary_markdown(report)
     if env.get("GITHUB_STEP_SUMMARY"):
         with open(env["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as fh:
-            fh.write(summary + "\n")
+            fh.write(summary_markdown(report, explain_all=True) + "\n")
 
     token, repo = env.get("GITHUB_TOKEN"), env.get("GITHUB_REPOSITORY")
     pr = pr_number_from_event(env.get("GITHUB_EVENT_PATH"))

@@ -9,16 +9,18 @@ from datetime import datetime, timezone
 
 from .. import __version__
 from ..findings import SEVERITIES, Finding, make
+from ..netguard import BlockedTarget
 from ..safefetch import SafeClient
 from ..scanner import ScanError
 from ..scoring import score
 from ..secretpatterns import SUPABASE_URL_RE
 from . import backend_rules, code_checks, deps, history
-from .git import GitError, Repo, TempDir, clone, dir_size, parse_github_url
+from .git import GitError, Repo, TempDir, clone, decode_text, dir_size, find_git_dir, parse_github_url, uncommitted_files
 from .github import RepoUnavailable, repo_metadata
 from .registry import Registry
 
 MAX_FILE_BYTES = 1024 * 1024
+MAX_LOCK_BYTES = 20 * 1024 * 1024  # lockfiles of big apps reach several MB
 MAX_TOTAL_BYTES = 60 * 1024 * 1024
 MAX_FILES = 8000
 MAX_CLONE_BYTES = 600 * 1024 * 1024
@@ -30,7 +32,7 @@ BINARY_EXT = re.compile(
 
 
 def _wanted(path: str, size: int) -> bool:
-    if size > MAX_FILE_BYTES or BINARY_EXT.search(path):
+    if size > (MAX_LOCK_BYTES if posixpath.basename(path) in deps.LOCK_PARSERS else MAX_FILE_BYTES) or BINARY_EXT.search(path):
         return False
     # Committed dependency folders are counted (code_checks) but not read.
     return not re.search(r"(^|/)(node_modules|\.?venv|__pycache__)/", path)
@@ -75,6 +77,10 @@ async def scan_git_dir(git_dir: str, *, target: str, client: SafeClient, meta: d
     all_paths = [e.path for e in tree]
     notes: list[str] = []
     wanted = [e for e in tree if _wanted(e.path, e.size)]
+    skipped = [e.path for e in tree if e.size > MAX_FILE_BYTES and not _wanted(e.path, e.size)
+               and not BINARY_EXT.search(e.path) and "node_modules/" not in e.path]
+    if skipped:
+        notes.append(f"{len(skipped)} file(s) over 1 MB were not scanned, e.g. {skipped[0]}.")
     budget, chosen = 0, []
     for e in sorted(wanted, key=lambda e: e.size):
         if len(chosen) >= MAX_FILES or budget + e.size > MAX_TOTAL_BYTES:
@@ -86,9 +92,8 @@ async def scan_git_dir(git_dir: str, *, target: str, client: SafeClient, meta: d
     files: dict[str, str] = {}
     for e in chosen:
         data = blobs.get(e.sha)
-        if data is None or b"\0" in data[:8192]:
-            continue
-        files[e.path] = data.decode("utf-8", "replace")
+        if data is not None:
+            files[e.path] = decode_text(data)
 
     findings: list[Finding] = []
     passed: list[str] = []
@@ -101,10 +106,10 @@ async def scan_git_dir(git_dir: str, *, target: str, client: SafeClient, meta: d
     stack = _stack(files, all_paths, parsed)
 
     # Backend access rules
-    sql = {p: t for p, t in files.items() if backend_rules.is_supabase_sql(p)}
     uses_supabase = "Supabase" in stack["backend"] or any(
         SUPABASE_URL_RE.search(t) for p, t in files.items() if not code_checks.TEST_OR_DOC_RE.search(p)
     )
+    sql = backend_rules.supabase_sql(files, uses_supabase=uses_supabase)
     if sql:
         f, p = backend_rules.check_supabase(sql)
         findings += f
@@ -165,7 +170,7 @@ async def scan_repo(url: str, *, registry: Registry | None = None) -> dict:
     async with SafeClient() as client:
         try:
             meta = await repo_metadata(client, owner, name)
-        except RepoUnavailable as exc:
+        except (RepoUnavailable, BlockedTarget) as exc:
             raise ScanError(str(exc)) from None
         with TempDir() as tmp:
             dest = os.path.join(tmp, "repo.git")
@@ -183,9 +188,22 @@ async def scan_repo(url: str, *, registry: Registry | None = None) -> dict:
 async def scan_local(path: str, *, registry: Registry | None = None) -> dict:
     """Scan a repository on this machine (what's committed, not uncommitted changes)."""
     path = os.path.abspath(path)
-    git_dir = os.path.join(path, ".git") if os.path.isdir(os.path.join(path, ".git")) else path
-    if not os.path.exists(os.path.join(git_dir, "HEAD")):
+    if not os.path.isdir(path):
+        raise ScanError(f"The folder {path} doesn't exist")
+    git_dir = find_git_dir(path)
+    if not git_dir:
         raise ScanError(f"{path} is not a git repository")
     async with SafeClient() as client:
-        return await scan_git_dir(git_dir, target=posixpath.basename(path.replace("\\", "/")), client=client,
-                                  registry=registry)
+        report = await scan_git_dir(git_dir, target=posixpath.basename(path.replace("\\", "/")), client=client,
+                                    registry=registry)
+    if note := uncommitted_note(path):
+        report["notes"].append(note)
+    return report
+
+
+def uncommitted_note(path: str) -> str | None:
+    """Say so when the working copy holds changes the scan can't see: only commits are read."""
+    changed = uncommitted_files(path)
+    if not changed:
+        return None
+    return f"{changed} file(s) have changes you haven't committed. Those changes weren't checked: commit them, then run this again."

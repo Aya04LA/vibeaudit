@@ -25,7 +25,10 @@ def normalize_url(raw: str) -> str:
     raw = raw.strip()
     if "://" not in raw:
         raw = "https://" + raw
-    parts = urlsplit(raw)
+    try:
+        parts = urlsplit(raw)
+    except ValueError as exc:
+        raise ScanError(f"Invalid URL: {exc}") from None
     return parts._replace(fragment="").geturl()
 
 
@@ -102,7 +105,8 @@ async def scan(raw_url: str, *, use_browser: bool = True, allow_private: bool = 
         is_https = final.scheme == "https"
         snap = Snapshot(target=url, document=doc, site_host=final.hostname or "", html_static=doc.text, notes=notes)
         if doc.status >= 400:
-            snap.notes.append(f"The page returned HTTP {doc.status}; results may be incomplete.")
+            snap.notes.append(f"The page answered with an error (HTTP {doc.status}), so there is no grade: "
+                              "these results are about that error page, not the site.")
 
         async def transport_checks():
             if not is_https:
@@ -149,7 +153,11 @@ async def scan(raw_url: str, *, use_browser: bool = True, allow_private: bool = 
             await insecure.aclose()
 
     findings.sort(key=_sort_key)
-    scores = score(findings)
+    scores = score(findings, not_checked=["privacy"] if any("inconclusive" in n for n in privacy_notes) else [])
+    if doc.status >= 400:
+        # An error or "are you a robot?" page says little about the real site: no grade, no all-clear.
+        scores.update(overall_score=None, grade=None)
+        passed = []
     return {
         "target": url,
         "final_url": doc.final_url,

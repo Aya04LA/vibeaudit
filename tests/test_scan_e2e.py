@@ -1,5 +1,11 @@
 """End-to-end scans of a deliberately vulnerable 'vibe-coded' site served locally."""
 
+import asyncio
+import os
+import socket
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+
 import pytest
 
 from vibeaudit.scanner import ScanError, scan
@@ -53,7 +59,7 @@ def _chromium_available() -> bool:
         from playwright.sync_api import sync_playwright
 
         with sync_playwright() as p:
-            p.chromium.launch().close()
+            p.chromium.launch(executable_path=os.environ.get("VIBEAUDIT_CHROMIUM") or None).close()
         return True
     except Exception:
         return False
@@ -96,3 +102,74 @@ async def test_non_html_target_rejected(serve):
 async def test_private_target_rejected_without_dev_flag():
     with pytest.raises(ScanError):
         await scan("http://127.0.0.1/", use_browser=False)
+
+
+class _Page(BaseHTTPRequestHandler):
+    status, headers_out, body = 200, (), "<html><body><p>hello there</p></body></html>"
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_response(self.status)
+        self.send_header("Content-Type", "text/html")
+        for k, v in self.headers_out:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(self.body.encode())
+
+
+@pytest.fixture
+def page():
+    servers = []
+
+    def start(**attrs) -> str:
+        srv = HTTPServer(("127.0.0.1", 0), type("P", (_Page,), attrs))
+        Thread(target=srv.serve_forever, daemon=True).start()
+        servers.append(srv)
+        return f"http://127.0.0.1:{srv.server_address[1]}/"
+
+    yield start
+    for srv in servers:
+        srv.shutdown()
+
+
+@needs_browser
+async def test_repeated_response_headers_do_not_hang_the_browser(page):
+    url = page(headers_out=[("Vary", "Accept"), ("Vary", "Cookie"), ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")])
+    report = await asyncio.wait_for(scan(url, allow_private=True), timeout=30)
+    assert report["coverage"]["rendered_in_browser"]
+
+
+@needs_browser
+async def test_webrtc_cannot_send_packets_to_private_addresses(page):
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp.bind(("127.0.0.1", 0))
+    udp.settimeout(0.1)
+    port = udp.getsockname()[1]
+    url = page(body=f"""<html><body><p>hello</p><script>
+        const pc = new RTCPeerConnection({{iceServers: [{{urls: "stun:127.0.0.1:{port}"}}]}});
+        pc.createDataChannel("x");
+        pc.createOffer().then((o) => pc.setLocalDescription(o));
+    </script></body></html>""")
+    await scan(url, allow_private=True)
+    with pytest.raises(TimeoutError):
+        udp.recvfrom(100)
+    udp.close()
+
+
+async def test_an_error_page_gets_no_grade(page):
+    report = await scan(page(status=403), use_browser=False, allow_private=True)
+    assert report["overall_score"] is None and report["grade"] is None and report["passed"] == []
+    assert any("HTTP 403" in n for n in report["notes"])
+
+
+async def test_unusable_script_urls_are_skipped(page):
+    url = page(body='<html><body><script src="http://[bad"></script><script src="http://x:99999/a.js"></script>ok</body></html>')
+    assert await scan(url, use_browser=False, allow_private=True)
+
+
+@pytest.mark.parametrize("url", ["http://[bad", ".", "http://" + "a" * 64 + ".com", "http://a..b"])
+async def test_malformed_urls_are_a_clear_error(url):
+    with pytest.raises(ScanError):
+        await scan(url, use_browser=False)

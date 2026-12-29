@@ -1,1 +1,1 @@
-"""Repository scanner (phase 2)."""
+"""Repository scanner."""

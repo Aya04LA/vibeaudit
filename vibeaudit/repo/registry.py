@@ -60,6 +60,16 @@ class Registry:
             except (httpx.HTTPError, BlockedTarget) as exc:
                 raise LookupFailed(str(exc)) from None
 
+    @staticmethod
+    def _json(body: bytes) -> dict:
+        try:
+            doc = json.loads(body)
+        except ValueError:
+            doc = None
+        if not isinstance(doc, dict):  # e.g. a proxy's login page with status 200
+            raise LookupFailed("unreadable answer")
+        return doc
+
     async def npm(self, name: str) -> PackageInfo | None:
         """None if the package doesn't exist."""
         res = await self._get(f"https://registry.npmjs.org/{quote(name, safe='@')}", max_bytes=MAX_PACKUMENT_BYTES)
@@ -69,7 +79,7 @@ class Registry:
             raise LookupFailed(f"npm returned {res.status}")
         info = PackageInfo()
         if not res.truncated:  # a packument this big belongs to a long-established package
-            doc = json.loads(res.body)
+            doc = self._json(res.body)
             info.created = _parse_time(doc.get("time", {}).get("created"))
             latest = doc.get("dist-tags", {}).get("latest")
             scripts = doc.get("versions", {}).get(latest, {}).get("scripts", {}) if latest else {}
@@ -77,7 +87,7 @@ class Registry:
         try:
             dl = await self._get(f"https://api.npmjs.org/downloads/point/last-week/{quote(name, safe='@/')}")
             if dl.status == 200:
-                info.weekly_downloads = json.loads(dl.body).get("downloads")
+                info.weekly_downloads = self._json(dl.body).get("downloads")
         except LookupFailed:
             pass
         return info
@@ -90,7 +100,7 @@ class Registry:
             raise LookupFailed(f"PyPI returned {res.status}")
         info = PackageInfo()
         if not res.truncated:
-            doc = json.loads(res.body)
+            doc = self._json(res.body)
             times = [
                 t for files in doc.get("releases", {}).values() for f in files
                 if (t := _parse_time(f.get("upload_time_iso_8601")))
@@ -110,7 +120,7 @@ class Registry:
                                   headers={"Content-Type": "application/json"}, max_bytes=16 * 1024 * 1024)
             if res.status != 200:
                 raise LookupFailed(f"OSV returned {res.status}")
-            for q, result in zip(batch, json.loads(res.body).get("results", [])):
+            for q, result in zip(batch, self._json(res.body).get("results", [])):
                 ids = [v["id"] for v in result.get("vulns", [])]
                 if ids:
                     out[q] = ids
@@ -118,7 +128,7 @@ class Registry:
 
     async def vuln(self, vuln_id: str, ecosystem: str, name: str) -> Vuln:
         res = await self._get(f"https://api.osv.dev/v1/vulns/{quote(vuln_id)}")
-        doc = json.loads(res.body) if res.status == 200 else {}
+        doc = self._json(res.body) if res.status == 200 else {}
         sev = _GHSA_SEVERITY.get(str(doc.get("database_specific", {}).get("severity", "")).upper(), "medium")
         fixed = []
         for aff in doc.get("affected", []):
@@ -126,6 +136,8 @@ class Registry:
             if pkg.get("ecosystem") != ecosystem or pkg.get("name", "").lower() != name.lower():
                 continue
             for rng in aff.get("ranges", []):
+                if rng.get("type") == "GIT":  # commit hashes, not versions anyone can install
+                    continue
                 fixed += [e["fixed"] for e in rng.get("events", []) if "fixed" in e]
         summary = doc.get("summary") or (doc.get("details") or "")[:200] or vuln_id
         return Vuln(vuln_id, summary, sev, fixed)
