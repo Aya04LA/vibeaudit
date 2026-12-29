@@ -106,7 +106,7 @@ def public_env_secret_uses(text: str, path: str):
     pattern = PUBLIC_ENV_ASSIGN_RE if ENV_LIKE_FILE_RE.search(path) else PUBLIC_ENV_READ_RE
     for m in pattern.finditer(text):
         var = m.group(1)
-        if not PUBLIC_ENV_OK_RE.search(var):
+        if not PUBLIC_ENV_OK_RE.search(var) and not _ignored(text, m.start(1)):
             yield var, m.start(1)
 
 

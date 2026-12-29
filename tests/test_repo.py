@@ -317,3 +317,10 @@ def test_env_value_classification(key, value, secret):
 def test_public_env_secret_uses(path, text, expected):
     from vibeaudit.repo.code_checks import public_env_secret_uses
     assert [v for v, _ in public_env_secret_uses(text, path)] == expected
+
+
+def test_ignore_marker_also_covers_public_variables():
+    line = "const k = import.meta.env.VITE_OPENAI_API_KEY;"
+    for text, flagged in ((line, True), (line + " // vibeaudit:ignore", False)):
+        found = code_checks.check({"src/a.ts": text}, ["src/a.ts"])[0]
+        assert any(f.id == "repo.public_env_secret" for f in found) is flagged
