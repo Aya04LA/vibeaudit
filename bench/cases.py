@@ -109,13 +109,13 @@ def _env():
         ("random secret", f"SECRET_KEY={_chars(32)}", True), ("password", f"DB_PASSWORD={_chars(12)}", True),
         ("database URL", f"DATABASE_URL=postgres://app:{_chars(12)}@db.example-host.net/app", True),
         ("quoted", f'JWT_SECRET="{_chars(32)}"', True), ("export", f"export API_TOKEN={_chars(24)}", True),
-        ("secret behind VITE_", f"VITE_OPENAI_API_KEY={_chars(40)}", True),
+        ("secret behind VITE_", f"VITE_OPENAI_API_KEY={_chars(40)}", True),  # vibeaudit:ignore
         ("unknown name", f"MY_THING={_chars(32)}", True),
         ("placeholder", "SECRET_KEY=changeme", False), ("template", "API_KEY=<your key>", False),
         ("from another variable", "API_KEY=${OTHER_KEY}", False), ("empty", "API_KEY=", False),
         ("local database", "DATABASE_URL=postgres://postgres:postgres@localhost/app", False),
         ("Supabase URL", "VITE_SUPABASE_URL=https://abcdefghijklmnopqrst.supabase.co", False),
-        ("Supabase anon key", f"VITE_SUPABASE_ANON_KEY={jwt({'role': 'anon'})}", False),
+        ("Supabase anon key", f"VITE_SUPABASE_ANON_KEY={jwt({'role': 'anon'})}", False),  # vibeaudit:ignore
         ("model setting", "TOKENIZER_MODEL=cl100k_base", False), ("number", "TOKEN_LIMIT=100000000", False),
         ("mail host", "SMTP_HOST=smtp.example-host.net", False), ("comment", f"# SECRET_KEY={_chars(32)}", False),
     ):
@@ -124,20 +124,21 @@ def _env():
 
 
 def _public_env():
+    # The names below are the examples themselves, so our own check on pull requests skips these lines.
     for name, path, text, problem in (
-        ("Vite", "src/a.ts", "import.meta.env.VITE_OPENAI_API_KEY", True),
-        ("Next.js", "app/page.tsx", "process.env.NEXT_PUBLIC_STRIPE_SECRET", True),
-        ("Create React App", "src/a.js", "process.env.REACT_APP_DB_PASSWORD", True),
-        ("Expo", "App.tsx", "process.env.EXPO_PUBLIC_ANTHROPIC_API_KEY", True),
-        ("Dockerfile", "Dockerfile", "ENV NEXT_PUBLIC_DATABASE_URL=x", True),
-        ("workflow", ".github/workflows/a.yml", "    VITE_SERVICE_ROLE_KEY: x", True),
-        ("destructured", "src/a.ts", "const { VITE_OPENAI_API_KEY } = import.meta.env;", True),
+        ("Vite", "src/a.ts", "import.meta.env.VITE_OPENAI_API_KEY", True),  # vibeaudit:ignore
+        ("Next.js", "app/page.tsx", "process.env.NEXT_PUBLIC_STRIPE_SECRET", True),  # vibeaudit:ignore
+        ("Create React App", "src/a.js", "process.env.REACT_APP_DB_PASSWORD", True),  # vibeaudit:ignore
+        ("Expo", "App.tsx", "process.env.EXPO_PUBLIC_ANTHROPIC_API_KEY", True),  # vibeaudit:ignore
+        ("Dockerfile", "Dockerfile", "ENV NEXT_PUBLIC_DATABASE_URL=x", True),  # vibeaudit:ignore
+        ("workflow", ".github/workflows/a.yml", "    VITE_SERVICE_ROLE_KEY: x", True),  # vibeaudit:ignore
+        ("destructured", "src/a.ts", "const { VITE_OPENAI_API_KEY } = import.meta.env;", True),  # vibeaudit:ignore
         ("server only", "src/a.ts", "process.env.OPENAI_API_KEY", False),
-        ("anon key", "src/a.ts", "import.meta.env.VITE_SUPABASE_ANON_KEY", False),
-        ("publishable key", "src/a.ts", "import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY", False),
+        ("anon key", "src/a.ts", "import.meta.env.VITE_SUPABASE_ANON_KEY", False),  # vibeaudit:ignore
+        ("publishable key", "src/a.ts", "import.meta.env.VITE_STRIPE_PUBLISHABLE_KEY", False),  # vibeaudit:ignore
         ("URL", "src/a.ts", "import.meta.env.VITE_API_URL", False),
-        ("advice in a comment", "src/a.ts", "// never use VITE_OPENAI_API_KEY", False),
-        ("documentation", "README.md", "import.meta.env.VITE_OPENAI_API_KEY", False),
+        ("advice in a comment", "src/a.ts", "// never use VITE_OPENAI_API_KEY", False),  # vibeaudit:ignore
+        ("documentation", "README.md", "import.meta.env.VITE_OPENAI_API_KEY", False),  # vibeaudit:ignore
     ):
         yield Case("Secrets in public variables", name, {path: text + "\n"}, problem)
 
