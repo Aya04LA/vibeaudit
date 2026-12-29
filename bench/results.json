@@ -1,0 +1,18 @@
+{
+  "cases": 211,
+  "mistakes": [
+    "missed: Committed .env files: unknown name",
+    "missed: Firebase access rules: a function that returns true",
+    "missed: Leaked keys: AWS secret under another name",
+    "missed: Leaked keys: Azure storage key",
+    "missed: Leaked keys: basic auth in a header",
+    "missed: Leaked keys: database password in separate fields",
+    "missed: Leaked keys: key in base64",
+    "missed: Leaked keys: key split in two",
+    "missed: Leaked keys: own signing secret",
+    "missed: Leaked keys: password with no known format",
+    "missed: Secrets in public variables: destructured",
+    "missed: Supabase access rules: checks login, not owner",
+    "missed: Supabase access rules: compares a column with itself"
+  ]
+}

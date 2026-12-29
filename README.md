@@ -1,143 +1,141 @@
 # VibeAudit
 
-Finds the security and privacy mistakes AI-built apps typically ship with, in two free scans:
+[![CI](https://github.com/Aya04LA/vibeaudit/actions/workflows/ci.yml/badge.svg)](https://github.com/Aya04LA/vibeaudit/actions/workflows/ci.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-- **Site scan** (phase 1): looks at a live website the way a visitor's browser sees it.
-- **Repo scan** (phase 2): reads a public GitHub repository, including its full git history.
-- **PR bot**: a GitHub Action that checks every pull request and comments on the exact lines that add a problem.
+**Catches the security mistakes AI coding tools make, before you merge them:** leaked keys, secrets
+shipped to the browser, packages that don't exist, and Supabase or Firebase data left open to everyone.
+It explains each one in plain language, with what to do about it.
 
-## Site scan: what it checks (passive only)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/pr-check-dark.png">
+  <img src="docs/pr-check-light.png" alt="An example pull request comment by VibeAudit. It found 4 new issues: a Stripe live key in src/pay.ts, a package called react-router-domm that doesn't exist, an OpenAI key in a public variable, and an orders table without Row Level Security. Below it, the explanation of the first one and how to fix it.">
+</picture>
 
-| Area | Checks |
+## Check every pull request
+
+Save this as `.github/workflows/vibeaudit.yml`:
+
+```yaml
+name: VibeAudit
+on: pull_request
+permissions:
+  contents: read
+  pull-requests: write
+jobs:
+  security-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: Aya04LA/vibeaudit@v1
+```
+
+You get one summary comment, a comment on each line that adds a problem, and a failed check for
+anything high or critical (change it with `fail-on:`). Problems that were already there are never
+blamed on the pull request. On pull requests from forks, where GitHub doesn't allow comments, the
+results are in the job summary.
+
+## Check a project or a website from your computer
+
+You need Python 3.12 or newer, and git.
+
+```bash
+pip install "vibeaudit @ git+https://github.com/Aya04LA/vibeaudit"
+```
+
+```bash
+vibeaudit .                          # this project, with its git history
+vibeaudit github.com/owner/repo      # a public GitHub repository
+vibeaudit example.com --no-browser   # a live website, the way a visitor's browser gets it
+vibeaudit pr --base main             # only what your branch changes
+```
+
+Don't run `pip install vibeaudit` on its own: that name on PyPI belongs to somebody else's project.
+
+Websites built with JavaScript need a real browser to be checked properly:
+
+```bash
+pip install "vibeaudit[site] @ git+https://github.com/Aya04LA/vibeaudit"
+playwright install chromium
+vibeaudit example.com
+```
+
+Add `--json` for a machine-readable report and `--fail-on high` to use a scan in a script. `vibeaudit
+--help` has the rest.
+
+## How well does it work?
+
+On its own set of examples, which runs on every change:
+
+<!-- bench:start -->
+| What | Problems caught | False alarms on safe code |
+|---|---|---|
+| Leaked keys | 100 of 108 | 0 of 25 |
+| Committed .env files | 6 of 7 | 0 of 12 |
+| Secrets in public variables | 6 of 7 | 0 of 6 |
+| Supabase access rules | 13 of 15 | 0 of 16 |
+| Firebase access rules | 8 of 9 | 0 of 6 |
+| **All** | 133 of 146 | 0 of 65 |
+<!-- bench:end -->
+
+These are small made-up examples, written by the same person as the checks, so they show what's covered
+and catch anything that breaks. They **don't** tell you how often it's right on real projects. The ones it
+misses are listed in [`bench/results.json`](bench/results.json): for example a password with no known
+format, or a key split in two. Run it yourself with `python -m bench`.
+
+If it flags a key that's only a test value, add a comment with `vibeaudit:ignore` on that line.
+
+## What it checks
+
+| | |
 |---|---|
-| **Secrets in public JS** | Stripe, OpenAI, Anthropic, Groq, Hugging Face, GitHub, AWS, Slack, SendGrid, Twilio, Mailgun keys, private keys, **Supabase `service_role` / `sb_secret_` keys**, Google API keys, hardcoded JWTs |
-| **Backend exposure** | Supabase / Firebase detected → RLS / Security Rules advisory |
-| **Source maps** | Referenced `.map` files that expose original source; inline source maps |
-| **TLS** | Certificate validity, expiry, HTTP→HTTPS redirect |
-| **Headers** | HSTS, CSP (header or `<meta>`), clickjacking, nosniff, Referrer-Policy, Permissions-Policy, version leaks, wildcard CORS |
-| **Cookies** | Secure / HttpOnly / SameSite on session-like cookies |
-| **Privacy** | Collects personal data (forms, auth SDKs, trackers) but no privacy-policy link; trackers without a consent banner |
-| **Stack** | Hosting, AI builder (Lovable, Bolt, Replit, v0), framework, backend |
+| **Leaked keys** | Stripe, OpenAI, Anthropic, OpenRouter, Groq, xAI, Replicate, Hugging Face, GitHub, GitLab, npm, AWS, Slack, SendGrid, Resend, Twilio, Mailgun, Supabase, Google, database URLs with a password, private keys. In the code, in `.env` files, in a website's JavaScript, and in git history (the latest 5,000 commits or 100 MB of changes, and it says so when there's more) |
+| **Secrets sent to the browser** | Secret-looking names behind `VITE_`, `NEXT_PUBLIC_`, `REACT_APP_`, `EXPO_PUBLIC_` or `PUBLIC_` |
+| **Supabase** | Tables without Row Level Security and policies open to everyone, read from your migrations |
+| **Firebase** | Security rules that are open, or still in test mode |
+| **Packages** | Names that don't exist (AI tools invent them, and anyone can register them), typos of popular ones, brand-new ones, known vulnerabilities, missing lockfiles. For npm, yarn, pnpm, bun, pip, Poetry, uv, PDM and Pipenv |
+| **Live websites** | Keys in the JavaScript, source maps, HTTPS, security headers, cookies, a missing privacy policy or cookie banner. It only requests what the page itself uses, plus the `http://` version of the address to see if it redirects. It never guesses paths like `/admin` |
 
-"Passive" means the scanner only requests what the page itself loads or references. It doesn't guess paths (`/.env`, `/admin`) or send anything but GET/HEAD; that's for the verified tier. In the browser pass, analytics beacons are recorded but **not sent**, so scans don't pollute the site's analytics.
+**What it doesn't do:** without the AI review it doesn't read your code's logic, so it won't notice SQL
+injection or an endpoint that forgets to check who's asking. A clean result means "none of these known
+mistakes", not "secure".
 
-## Repo scan: what it checks
+**Compared with other tools:** gitleaks and TruffleHog know far more kinds of keys (and TruffleHog checks
+if they still work), Semgrep analyses code properly, and securityheaders.com grades headers. VibeAudit is
+a small tool that puts the few checks AI-built apps most often fail in one place, explained for people who
+don't do security for a living.
 
-| Area | Checks |
-|---|---|
-| **Secrets** | Same patterns as the site scan, in the current code (with file:line) **and in every commit of every branch**: a deleted key is still a leaked key |
-| **.env files** | Committed `.env` files with real values (placeholders like `changethis` and public config like `VITE_SUPABASE_URL` are ignored); `.env` files deleted but still in history; `.gitignore` not excluding `.env` (only for projects that use env vars) |
-| **Public env vars** | Secrets routed through `VITE_*`, `NEXT_PUBLIC_*`, `REACT_APP_*`, `EXPO_PUBLIC_*`, `PUBLIC_*`, which get shipped to the browser |
-| **Supabase** | Tables created in migrations without Row Level Security; policies with `using (true)`; Supabase used with no migrations to verify |
-| **Firebase** | Rules that allow everything, or are still in test mode |
-| **Dependencies** | Packages that don't exist (**slopsquatting**), typosquats of popular packages, brand-new packages (with install scripts), known CVEs via OSV (from lockfiles), missing lockfiles in apps, unpinned Python deps |
-| **Hygiene** | Committed `node_modules` / virtualenvs / `__pycache__` |
+## Optional: AI review
 
-### Safety when handling untrusted repos
+Some mistakes don't have a pattern, like an endpoint that shows any order to any user. With an Anthropic
+API key, Claude also reads the pull request and looks for missing permission checks, injection,
+unverified webhooks and similar problems.
 
-- **Only `github.com/owner/repo` is accepted.** The clone URL is rebuilt from the validated owner/name pair, so user input never reaches `git` (no `ext::` or `ssh://` transports, no option injection).
-- **Clones are bare:** there's no working tree, so a malicious repo can't plant symlinks, reserved filenames or long paths. Files are read as git blobs, and symlink entries are skipped.
-- **Git runs locked down:** system/global config ignored, hooks disabled, https only, LFS off, no credential helpers, and timeouts on every call.
-- **Size limits:** GitHub's API size check runs before cloning, the clone size is checked after, and file count, bytes read and history scanned are all capped.
-
-## PR bot (GitHub Action)
-
-Copy [`examples/vibeaudit-pr.yml`](examples/vibeaudit-pr.yml) to `.github/workflows/` in any repo. On every pull request it:
-
-- checks **only what the PR adds**: leaked keys, `.env` secrets, secrets behind `VITE_*`/`NEXT_PUBLIC_*` vars, new packages that don't exist or are typos of popular ones, new vulnerable versions, new Supabase tables without RLS, open policies and Firebase rules. Problems already on the base branch are never blamed on the PR;
-- posts **one summary comment** (updated in place on each push) and **inline comments on the exact lines**, deduplicated across pushes;
-- adds line **annotations** and a **job summary**, which still work on PRs from forks (where GitHub gives a read-only token);
-- **fails the check** at the severity you choose (`fail-on: high` by default).
-
-Security of the bot itself:
-- It never runs code from the PR; files are read as git blobs.
-- Event values reach the shell only through env vars, never `${{ }}` inside `run:`.
-- Git refs are validated so they can't be read as options.
-- Comment text is sanitized (no HTML, no @mentions from PR-controlled names), and workflow-command output is escaped.
-- Secrets are always masked, because Actions logs on public repos are public.
-
-### AI review (optional)
-
-Pattern checks can't see the bug the pitch is about: an endpoint that never checks whether the user may touch *that* record (IDOR / missing authorization). With an Anthropic API key, the bot adds a Claude review of the PR focused on authorization, authentication gaps, injection, unverified webhooks, risky CORS, missing rate limits and privileged keys used without user checks.
-
-- **Read-only, no execution:** Claude can only `read_file`, `search` and `list_files` on the PR's commit (git blobs). There's no shell, filesystem or network, so instructions planted in a PR have nothing to act on, and PR content is marked as untrusted data in the prompt.
-- **Verified findings only:** every finding must cite a file, line and the exact code. The citation is checked against the real file before posting; anything that doesn't match, or sits in a file the PR doesn't touch, is dropped.
-- **Labelled:** AI comments are marked "AI review (confidence: …)" so people know to double-check them.
-- **Bounded:** capped turns, tokens and tool output. Each run reports tokens and an estimated cost (`report["ai"]`), the numbers you need to price credits.
-- **Safe failure:** off without a key (PRs from forks never get secrets), and refusals or API errors fall back to the standard checks.
-
-Enable it in the workflow with `anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}`. Default model is `claude-opus-5-5` at `high` effort; set `ai-model: claude-sonnet-5-5` for about half the cost.
-
-Run the same check locally before pushing:
-
-```bash
-python -m vibeaudit pr --base origin/main          # exit code 1 if it finds high/critical issues
-python -m vibeaudit pr --base origin/main --ai     # plus the AI review (needs ANTHROPIC_API_KEY and the `ai` extra)
+```yaml
+      - uses: Aya04LA/vibeaudit@v1
+        with:
+          anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # ai-model: claude-sonnet-5-5   # about half the price
 ```
 
-## Run it
+The changed code, and files needed to understand it, are then **sent to Anthropic**, with the keys
+VibeAudit recognises masked first. It's billed to your key, and each run prints an estimated cost.
+Every finding has to quote real code or it's dropped, and they're marked as AI so you know to
+double-check them. On your computer: `vibeaudit pr --base main --ai`.
 
-```bash
-python -m venv .venv
-.venv/Scripts/pip install -e ".[dev,site,api,ai]"   # macOS/Linux: .venv/bin/pip
-# core install (repo scans, PR checks) needs no extras; `site` adds the headless browser, `api` the web server, `ai` the Claude review
-.venv/Scripts/python -m playwright install chromium
-```
+This part is tested against Anthropic's own library with recorded answers. How good its findings are
+hasn't been measured yet.
 
-```bash
-python -m vibeaudit example.com              # site scan
-python -m vibeaudit github.com/owner/repo    # repo scan (public GitHub)
-python -m vibeaudit --local path/to/repo     # repo scan of a repo on your machine
-python -m vibeaudit example.com --json       # JSON report
-python -m vibeaudit example.com --no-browser # static HTML only (faster)
-uvicorn vibeaudit.api:app                    # POST /api/scan and /api/scan-repo {"url": "..."}
-pytest                                       # 116 tests
-```
+## More
 
-Set `GITHUB_TOKEN` to raise GitHub's API limit from 60 to 5,000 requests/hour. To scan a site on your own machine during development, set `VIBEAUDIT_ALLOW_PRIVATE=1`. **Never set this in production.**
-
-## SSRF protection: read before changing networking code
-
-The scanner fetches user-supplied URLs from your server, so it must not be usable to reach internal services (cloud metadata at `169.254.169.254`, `localhost`, private networks).
-
-- **Every connection is checked at connect time** (`safefetch.SafeBackend`), not in a pre-flight check. That covers redirects, keep-alive reconnects, and DNS rebinding: we connect to the exact IPs we validated.
-- **A host is refused if *any* of its IPs is private.** IPv4-mapped, 6to4 and Teredo IPv6 forms are unwrapped first.
-- **Only ports 80, 443, 8080 and 8443 are allowed.** URLs with credentials and non-HTTP schemes are rejected. Proxy env vars are ignored, since a proxy would resolve DNS itself.
-- **The headless browser never touches the network directly.** Every request it makes is intercepted and re-issued through the same safe client. WebSockets and service workers are blocked.
-- **Responses are size-capped, and the API rate-limits** per client and applies a per-target cooldown, so nobody can use the service to hammer a site.
-
-`tests/test_ssrf.py` and `test_browser_requests_go_through_ssrf_guard` fail if the guard is disabled (verified).
-
-## Layout
-
-```
-vibeaudit/
-  netguard.py      SSRF policy (which IPs/ports are allowed)
-  safefetch.py     HTTP client with the guard in its network backend
-  collect.py       static HTML/script collection + headless-browser pass
-  findings.py      catalog of every finding: title, plain-language explanation, fix
-  scoring.py       per-category scores, overall score, grade (critical caps at 40)
-  scanner.py       orchestrates a scan → JSON report
-  secretpatterns.py  secret regexes shared by both scanners
-  checks/          site checks: secrets, sourcemaps, headers, tls, privacy, fingerprint
-  repo/            repo scanner
-    git.py           locked-down bare clone + blob/history reading
-    code_checks.py   secrets, .env, .gitignore, public env vars, junk
-    history.py       secrets and .env files in past commits
-    backend_rules.py Supabase RLS from migrations, Firebase rules
-    deps.py          manifests/lockfiles, slopsquatting, typosquats, CVEs
-    registry.py      npm / PyPI / OSV clients
-    pr.py            diff-only PR scan with line mapping
-  ai/review.py     Claude review layer: read-only tools, verified citations, cost tracking
-  github_pr.py     PR comments, inline review, annotations, job summary
-  cli.py, api.py
-action.yml         the GitHub Action
-```
-
-## Roadmap
-
-See [docs/DECISIONS.md](docs/DECISIONS.md) for the decision log, open decisions and release status.
-
-## License
+- [How it protects itself](docs/SECURITY_DESIGN.md) from the code and websites it reads, and what each file does
+- [Design decisions](docs/DECISIONS.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Report a security problem](SECURITY.md)
+- To run it as a web service: install the `api` and `site` extras, then `uvicorn vibeaudit.api:app`. It has
+  `POST /api/scan` and `/api/scan-repo`, both taking `{"url": "..."}`. Behind a proxy, set
+  `VIBEAUDIT_TRUSTED_PROXIES=1` so that visitors don't share one rate limit
+- `GITHUB_TOKEN` raises GitHub's limit from 60 to 5,000 requests an hour. `VIBEAUDIT_ALLOW_PRIVATE=1` lets you
+  scan a site on your own machine; never set it on a server
 
 [Apache-2.0](LICENSE)
