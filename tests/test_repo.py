@@ -320,6 +320,8 @@ def test_public_env_secret_uses(path, text, expected):
 
 
 def test_ignore_marker_also_covers_public_variables():
+    from vibeaudit.repo import code_checks
+
     line = "const k = import.meta.env.VITE_OPENAI_API_KEY;"
     for text, flagged in ((line, True), (line + " // vibeaudit:ignore", False)):
         found = code_checks.check({"src/a.ts": text}, ["src/a.ts"])[0]
